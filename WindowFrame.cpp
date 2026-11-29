@@ -1,3 +1,9 @@
+#ifdef _WIN32
+// Per-monitor DPI calls need Windows 10, whatever older target the consumer builds for.
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
 #include "WindowFrame.h"
 
 #include "imgui.h"
