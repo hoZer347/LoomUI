@@ -4,6 +4,7 @@
 #include "Testing/Load.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -176,6 +177,46 @@ int FakeConsoleWindows(int count, char** arguments)
 		return 0;
 	};
 
+	if (kind == "terminal-holding" && count > 3)
+	{
+		const HANDLE client = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(std::atoi(arguments[3])));
+
+		if (!client)
+			return helper_failed;
+
+		const HWND terminal = Make(terminal_class, WS_OVERLAPPEDWINDOW);
+
+		if (!terminal)
+			return helper_failed;
+
+		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		Linger();
+		CloseHandle(client);
+
+		return 0;
+	};
+
+	if (kind == "terminal-busy" && count > 3)
+	{
+		std::vector<HANDLE> events(static_cast<size_t>(std::atoi(arguments[3])));
+
+		for (HANDLE& each : events)
+			each = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+		const HWND terminal = Make(terminal_class, WS_OVERLAPPEDWINDOW);
+
+		if (!terminal)
+			return helper_failed;
+
+		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		Linger();
+
+		for (const HANDLE each : events)
+			CloseHandle(each);
+
+		return 0;
+	};
+
 	if (kind == "pseudo")
 	{
 		if (!Wait([]() { return Find(terminal_class).found != nullptr; }))
@@ -215,6 +256,43 @@ namespace
 	constexpr auto hide_bound = std::chrono::milliseconds(1000 * load_slack);
 	constexpr auto hold_time = std::chrono::milliseconds(3500);
 	constexpr auto poll_step = std::chrono::milliseconds(10);
+	constexpr DWORD no_demo = 0;
+	constexpr int terminal_handles = 4000;
+	constexpr auto measure_time = std::chrono::seconds(2);
+	constexpr double guard_cpu_limit = 0.05;
+	constexpr double filetime_per_second = 1e7;
+
+	double ProcessSeconds()
+	{
+		FILETIME created, exited, kernel, user;
+		GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+
+		const auto seconds = [](const FILETIME& time)
+		{
+			ULARGE_INTEGER value{ };
+			value.LowPart = time.dwLowDateTime;
+			value.HighPart = time.dwHighDateTime;
+
+			return static_cast<double>(value.QuadPart) / filetime_per_second;
+		};
+
+		return seconds(kernel) + seconds(user);
+	};
+
+	struct Demo final
+	{
+		std::atomic<DWORD> process = no_demo;
+
+		std::function<bool(unsigned long)> Shown()
+		{
+			return [this](unsigned long each) { return process.load() != no_demo && each == process.load(); };
+		};
+	};
+
+	std::wstring Holding(DWORD client, bool handoff)
+	{
+		return L"terminal-holding " + std::to_wstring(client) + (handoff ? L" -Embedding" : L"");
+	};
 
 	std::wstring UniqueName()
 	{
@@ -258,7 +336,7 @@ namespace
 			return desktop && job && other;
 		};
 
-		bool Launch(const std::wstring& line, DWORD flags, bool inJob) const
+		DWORD Launch(const std::wstring& line, DWORD flags, bool inJob) const
 		{
 			std::wstring command = line;
 			std::wstring desktopName = name;
@@ -270,7 +348,7 @@ namespace
 			PROCESS_INFORMATION information{ };
 
 			if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags | CREATE_SUSPENDED, nullptr, nullptr, &startup, &information))
-				return false;
+				return 0;
 
 			const bool ok = AssignProcessToJobObject(inJob ? job : other, information.hProcess) != FALSE;
 
@@ -282,10 +360,10 @@ namespace
 			CloseHandle(information.hThread);
 			CloseHandle(information.hProcess);
 
-			return ok;
+			return ok ? information.dwProcessId : 0;
 		};
 
-		bool LaunchHelper(const wchar_t* arguments, bool inJob) const
+		DWORD LaunchHelper(const wchar_t* arguments, bool inJob) const
 		{
 			return Launch(L"\"" + test_executable.wstring() + L"\" --fake-console " + arguments, DETACHED_PROCESS, inJob);
 		};
@@ -493,6 +571,29 @@ TEST_CASE("A ConsoleGuard hides a Terminal window whose pseudo consoles are all 
 	CHECK_FALSE(scene.TerminalVisible());
 };
 
+TEST_CASE("A ConsoleGuard shows a hidden Terminal window again once a pseudo console outside the job joins it")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+
+	REQUIRE(scene.LaunchHelper(L"terminal 2", true));
+	REQUIRE(scene.LaunchHelper(L"pseudo", true));
+	REQUIRE(scene.LaunchHelper(L"pseudo", true));
+	REQUIRE(Eventually([&scene]() { return scene.Owned(pseudo_windows); }));
+
+	std::this_thread::sleep_for(settle);
+	REQUIRE_FALSE(scene.TerminalVisible());
+
+	REQUIRE(scene.LaunchHelper(L"pseudo", false));
+	REQUIRE(Eventually([&scene]() { return scene.Owned(pseudo_windows + 1); }));
+	CHECK(Eventually([&scene]() { return scene.TerminalVisible(); }, hide_bound));
+
+	std::this_thread::sleep_for(settle);
+	CHECK(scene.TerminalVisible());
+};
+
 TEST_CASE("A ConsoleGuard leaves a Terminal window visible when a pseudo console is outside the job")
 {
 	Scene scene;
@@ -608,4 +709,143 @@ TEST_CASE("A ConsoleGuard never holds a Terminal window that was not started for
 	};
 
 	CHECK_FALSE(hidden);
+};
+
+TEST_CASE("A ConsoleGuard keeps a handed off Terminal window hidden when its job console sits on another desktop")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+	const DWORD client = scene.LaunchHelper(L"idle", true);
+	bool seen = false;
+
+	REQUIRE(client != no_demo);
+	REQUIRE(scene.LaunchHelper(Holding(client, true).c_str(), false));
+	REQUIRE(Observe(scene, seen, [&scene]() { return scene.Terminal() != nullptr; }));
+	CHECK(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+
+	seen = false;
+	Watch(scene, seen, hold_time + settle);
+	CHECK_FALSE(seen);
+};
+
+TEST_CASE("A ConsoleGuard hides a Terminal window of a running Terminal when it hosts a job console")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+	const DWORD client = scene.LaunchHelper(L"idle", true);
+	bool seen = false;
+
+	REQUIRE(client != no_demo);
+	REQUIRE(scene.LaunchHelper(Holding(client, false).c_str(), false));
+	REQUIRE(Observe(scene, seen, [&scene]() { return scene.Terminal() != nullptr; }));
+	CHECK(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+
+	seen = false;
+	Watch(scene, seen, hold_time + settle);
+	CHECK_FALSE(seen);
+};
+
+TEST_CASE("A ConsoleGuard shows a held Terminal window when the console it hosts is outside the job")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+	const DWORD client = scene.LaunchHelper(L"idle", false);
+
+	REQUIRE(client != no_demo);
+	REQUIRE(scene.LaunchHelper(L"idle", true));
+	REQUIRE(scene.LaunchHelper(Holding(client, true).c_str(), false));
+	REQUIRE(Eventually([&scene]() { return scene.Terminal() != nullptr; }));
+
+	std::this_thread::sleep_for(hold_time);
+	REQUIRE(Eventually([&scene]() { return scene.TerminalVisible(); }, hide_bound));
+
+	std::this_thread::sleep_for(settle);
+	CHECK(scene.TerminalVisible());
+};
+
+TEST_CASE("A ConsoleGuard shows a Terminal window hosting the demo's console")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	Demo demo;
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, demo.Shown());
+	const DWORD client = scene.LaunchHelper(L"idle", true);
+
+	REQUIRE(client != no_demo);
+	demo.process = client;
+	REQUIRE(scene.LaunchHelper(Holding(client, true).c_str(), false));
+	REQUIRE(Eventually([&scene]() { return scene.TerminalVisible(); }));
+
+	std::this_thread::sleep_for(hold_time);
+	CHECK(scene.TerminalVisible());
+};
+
+TEST_CASE("A ConsoleGuard shows a hidden Terminal window once the console it hosts becomes the demo")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	Demo demo;
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, demo.Shown());
+	const DWORD client = scene.LaunchHelper(L"idle", true);
+
+	REQUIRE(client != no_demo);
+	REQUIRE(scene.LaunchHelper(Holding(client, true).c_str(), false));
+	REQUIRE(Eventually([&scene]() { return scene.Terminal() != nullptr; }));
+	REQUIRE(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+
+	std::this_thread::sleep_for(hold_time);
+	REQUIRE_FALSE(scene.TerminalVisible());
+
+	demo.process = client;
+	CHECK(Eventually([&scene]() { return scene.TerminalVisible(); }, hide_bound));
+
+	std::this_thread::sleep_for(settle);
+	CHECK(scene.TerminalVisible());
+};
+
+TEST_CASE("A ConsoleGuard shows a job console window once it belongs to the demo")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	Demo demo;
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, demo.Shown());
+
+	const DWORD root = scene.Launch(stays_open, DETACHED_PROCESS, true);
+	REQUIRE(root);
+	REQUIRE(Eventually([&scene]() { return scene.Has(true, false); }));
+	REQUIRE(Eventually([&scene]() { return !scene.Has(true, true); }));
+
+	demo.process = root;
+	CHECK(Eventually([&scene]() { return scene.Has(true, true); }, hide_bound));
+
+	std::this_thread::sleep_for(settle);
+	CHECK(scene.Has(true, true));
+};
+
+TEST_CASE("A ConsoleGuard stays cheap while a Terminal process holding thousands of handles is on screen")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+	REQUIRE(scene.LaunchHelper((L"terminal-busy " + std::to_wstring(terminal_handles)).c_str(), false));
+	REQUIRE(Eventually([&scene]() { return scene.TerminalVisible(); }));
+
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+	std::this_thread::sleep_for(settle);
+
+	const double before = ProcessSeconds();
+	std::this_thread::sleep_for(measure_time);
+	const double share = (ProcessSeconds() - before) / std::chrono::duration<double>(measure_time).count();
+
+	MESSAGE("guard CPU share of one core: ", share);
+	CHECK(scene.TerminalVisible());
+	CHECK(share < guard_cpu_limit);
 };
