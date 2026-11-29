@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ExtensionRegistry.h"
 #include "WindowFrame.h"
 
 #include "imgui.h"
@@ -99,7 +100,7 @@ namespace Loom
 		std::vector<Host> Hosts() const;
 
 		// Brings the OS window of the host holding the named window to the front. False when no host holds it.
-		static bool Raise(const std::string& windowName);
+		LOOM_UI_API static bool Raise(const std::string& windowName);
 
 		// Strip height at the current style.
 		static float StripHeight();
