@@ -93,5 +93,10 @@ namespace Loom::Images
 
 	std::vector<std::string> Pick(void* owner);
 
+	// The extension of the image or video the bytes begin with, empty for anything else.
+	std::string_view ExtensionOfContent(std::string_view bytes);
+
+	// Opens a local drive file in the shell by the extension of what it holds, never its own: a copy when the two differ.
+	// Network, device and stream paths and files that are no image or video are not opened.
 	void Open(const std::string& path);
 };

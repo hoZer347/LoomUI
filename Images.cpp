@@ -622,8 +622,66 @@ namespace Loom::Images
 		return picked;
 	};
 
+	std::string_view ExtensionOfContent(std::string_view bytes)
+	{
+		constexpr std::string_view bitmap_mark = "BM";
+		constexpr std::string_view mp4_mark = "ftyp";
+		constexpr std::string_view webm_mark = "\x1A\x45\xDF\xA3";
+		constexpr size_t mp4_offset = 4;
+
+		if (const std::string_view media = MediaOf(bytes); !media.empty())
+			return ExtensionOf(media);
+
+		if (bytes.starts_with(bitmap_mark))
+			return ".bmp";
+
+		if (bytes.starts_with(webm_mark))
+			return ".webm";
+
+		if (bytes.size() >= mp4_offset + mp4_mark.size() && bytes.substr(mp4_offset, mp4_mark.size()) == mp4_mark)
+			return ".mp4";
+
+		return { };
+	};
+
 	void Open(const std::string& path)
 	{
-		ShellExecuteW(nullptr, L"open", Text::Utf8Path(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		constexpr size_t header_length = 16;
+
+		if (!Text::IsLocalDrivePath(path))
+			return;
+
+		const std::filesystem::path source = Text::Utf8Path(path);
+		std::string header(header_length, '\0');
+
+		{
+			std::ifstream stream(source, std::ios::binary);
+			stream.read(header.data(), (std::streamsize)header.size());
+			header.resize((size_t)stream.gcount());
+		}
+
+		const std::string_view extension = ExtensionOfContent(header);
+
+		if (extension.empty())
+			return;
+
+		std::filesystem::path shown = source;
+		const std::string lower = Text::Lower(Text::PathUtf8(source.extension()));
+
+		if (lower != extension && !(lower == ".jpeg" && extension == ".jpg"))
+		{
+			std::error_code code;
+			const std::filesystem::path folder = std::filesystem::temp_directory_path(code) / "Loom" / "Open";
+
+			std::filesystem::create_directories(folder, code);
+
+			shown = folder / (HashName(path) + std::string(extension));
+			std::filesystem::copy_file(source, shown, std::filesystem::copy_options::overwrite_existing, code);
+
+			if (code)
+				return;
+		};
+
+		ShellExecuteW(nullptr, L"open", shown.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 	};
 };

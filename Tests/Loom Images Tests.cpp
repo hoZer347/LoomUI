@@ -551,4 +551,15 @@ TEST_SUITE("Loom Images")
 			CHECK(Images::ReadClipboard().files == std::vector<std::string>{ "C:\\a b.png", "C:\\caf\xC3\xA9.txt" });
 		});
 	};
+
+	TEST_CASE("the extension of content comes from its bytes, never its name")
+	{
+		CHECK(Images::ExtensionOfContent(Png(small_side, small_side)) == ".png");
+		CHECK(Images::ExtensionOfContent(Images::Encode(Solid(small_side, small_side), Images::Format::Jpeg)) == ".jpg");
+		CHECK(Images::ExtensionOfContent("GIF89a") == ".gif");
+		CHECK(Images::ExtensionOfContent("BM") == ".bmp");
+		CHECK(Images::ExtensionOfContent("@echo off\r\nexit").empty());
+		CHECK(Images::ExtensionOfContent("MZ").empty());
+		CHECK(Images::ExtensionOfContent("").empty());
+	};
 };
