@@ -44,14 +44,31 @@ namespace Loom
 			std::string& error,
 			const std::wstring& desktop = {});
 
+		// Another account to start a child as, with its profile loaded.
+		struct Logon final
+		{
+			// A local account's name, with "." as its domain unless one is given.
+			std::wstring user;
+			std::wstring domain = L".";
+			std::wstring password;
+
+			// The child's environment as name=value entries, each ended by a null, and a final null. Empty inherits the caller's.
+			std::wstring environment;
+
+			// Overwrites the password and the environment, which can hold a login token.
+			void Wipe();
+		};
+
 		// Starts the executable hidden and outside any job the caller runs in, if that job lets it.
+		// With a logon it starts as that account, hidden, through the secondary logon service.
 		// process is the child's handle, which the caller closes. On failure error says why.
 		static bool StartDetached(
 			const std::filesystem::path& executable,
 			const std::vector<std::wstring>& arguments,
 			const std::filesystem::path& workingDirectory,
 			void*& process,
-			std::string& error);
+			std::string& error,
+			const Logon* logon = nullptr);
 
 		// How CommandLineToArgvW reads an argument back.
 		static void AppendQuoted(std::wstring& line, const std::wstring& argument);

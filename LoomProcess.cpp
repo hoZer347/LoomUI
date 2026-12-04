@@ -108,6 +108,40 @@ namespace Loom
 			return GetLastError() == ERROR_ACCESS_DENIED && CreateProcessW(
 				executable.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, folder.empty() ? nullptr : folder.c_str(), &startup, &process);
 		};
+
+		bool CreateAs(
+			const Process::Logon& logon,
+			const std::filesystem::path& executable,
+			std::wstring& line,
+			const std::filesystem::path& folder,
+			PROCESS_INFORMATION& process)
+		{
+			STARTUPINFOW startup{ };
+			startup.cb = sizeof(startup);
+			startup.dwFlags = STARTF_USESHOWWINDOW;
+			startup.wShowWindow = SW_HIDE;
+
+			const DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+			void* const environment = logon.environment.empty() ? nullptr : (void*)logon.environment.data();
+			const wchar_t* const where = folder.empty() ? nullptr : folder.c_str();
+
+			if (CreateProcessWithLogonW(
+				logon.user.c_str(), logon.domain.c_str(), logon.password.c_str(), LOGON_WITH_PROFILE,
+				executable.c_str(), line.data(), flags | CREATE_BREAKAWAY_FROM_JOB, environment, where, &startup, &process))
+				return true;
+
+			return GetLastError() == ERROR_ACCESS_DENIED && CreateProcessWithLogonW(
+				logon.user.c_str(), logon.domain.c_str(), logon.password.c_str(), LOGON_WITH_PROFILE,
+				executable.c_str(), line.data(), flags, environment, where, &startup, &process);
+		};
+	};
+
+	void Process::Logon::Wipe()
+	{
+		SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+		password.clear();
+		SecureZeroMemory(environment.data(), environment.size() * sizeof(wchar_t));
+		environment.clear();
 	};
 
 	std::string Process::SystemError(unsigned long code)
@@ -237,7 +271,8 @@ namespace Loom
 		const std::vector<std::wstring>& arguments,
 		const std::filesystem::path& workingDirectory,
 		void*& process,
-		std::string& error)
+		std::string& error,
+		const Logon* logon)
 	{
 		std::wstring line;
 		AppendQuoted(line, executable.wstring());
@@ -250,7 +285,11 @@ namespace Loom
 
 		PROCESS_INFORMATION started{ };
 
-		if (!CreateHidden(executable, line, workingDirectory, started))
+		const bool created = logon != nullptr
+			? CreateAs(*logon, executable, line, workingDirectory, started)
+			: CreateHidden(executable, line, workingDirectory, started);
+
+		if (!created)
 		{
 			error = SystemError(GetLastError());
 			return false;

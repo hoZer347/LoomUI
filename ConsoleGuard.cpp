@@ -24,6 +24,7 @@ namespace Loom
 		constexpr const wchar_t* pseudo_class = L"PseudoConsoleWindow";
 		constexpr const wchar_t* terminal_class = L"CASCADIA_HOSTING_WINDOW_CLASS";
 		constexpr size_t class_capacity = 64;
+		constexpr UINT hide_flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
 
 		constexpr DWORD no_thread = 0;
 		constexpr UINT expire_step_ms = 250;
@@ -51,6 +52,11 @@ namespace Loom
 		#pragma endregion
 
 		#pragma region Helpers
+
+		void Vanish(HWND window)
+		{
+			SetWindowPos(window, nullptr, 0, 0, 0, 0, hide_flags);
+		};
 
 		bool HasClass(HWND window, const wchar_t* expected)
 		{
@@ -287,7 +293,7 @@ namespace Loom
 		if (std::wcscmp(name, terminal_class) == 0)
 		{
 			if (Holding(handle))
-				ShowWindow(handle, SW_HIDE);
+				Vanish(handle);
 			else if (Hidable(handle))
 				Conceal(handle, true);
 		}
@@ -309,13 +315,24 @@ namespace Loom
 		else if (std::wcscmp(name, console_class) == 0
 			&& IsWindowVisible(handle)
 			&& GetAncestor(handle, GA_PARENT) == GetDesktopWindow()
-			&& Judge(handle, ParentsOfAll()).ours)
+			&& Owns(handle))
 			Conceal(handle, false);
+	};
+
+	bool Process::ConsoleGuard::Owns(void* window) const
+	{
+		DWORD owner = 0;
+		GetWindowThreadProcessId((HWND)window, &owner);
+
+		if (!m_shown && Loom::InJob(owner, (HANDLE)m_job))
+			return true;
+
+		return Judge(window, ParentsOfAll()).ours;
 	};
 
 	void Process::ConsoleGuard::Conceal(void* window, bool terminal)
 	{
-		ShowWindow((HWND)window, SW_HIDE);
+		Vanish((HWND)window);
 
 		const bool known = std::any_of(
 			m_hidden.begin(),
@@ -337,7 +354,7 @@ namespace Loom
 		if (!Handoff(window) && Clients(window).empty())
 			return;
 
-		ShowWindow((HWND)window, SW_HIDE);
+		Vanish((HWND)window);
 		m_held.push_back({ window, GetTickCount64(), false });
 	};
 

@@ -3,6 +3,7 @@
 #include "Testing/Load.h"
 
 #include "ConsoleGuard.h"
+#include "Files.h"
 #include "LoomProcess.h"
 
 #include <algorithm>
@@ -54,7 +55,7 @@ namespace
 			return;
 		};
 
-		std::ofstream(target, std::ios::app) << text << std::endl;
+		Loom::Files::AppendWhole(target, text + "\n");
 	};
 
 	DWORD Start(std::wstring command, DWORD flags)
@@ -553,6 +554,18 @@ namespace
 
 TEST_SUITE("Loom Process")
 {
+	TEST_CASE("wiping a logon clears its password and its environment, which can hold a login token")
+	{
+		Loom::Process::Logon logon;
+		logon.password = L"secret";
+		logon.environment = std::wstring(L"CLAUDE_CODE_OAUTH_TOKEN=token") + L'\0' + L'\0';
+
+		logon.Wipe();
+
+		CHECK(logon.password.empty());
+		CHECK(logon.environment.empty());
+	};
+
 	TEST_CASE("a launched child's output carries what it prints, and its exit code")
 	{
 		Child child({ "--print", "printed", std::to_string(exit_code) });

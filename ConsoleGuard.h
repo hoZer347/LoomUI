@@ -62,6 +62,7 @@ namespace Loom
 		void Release(void* terminal, bool show);
 		void Foreground(void* window);
 		bool Holding(void* terminal) const;
+		bool Owns(void* window) const;
 		Standing Judge(
 			void* window,
 			const std::unordered_map<unsigned long, unsigned long>& parents) const;
