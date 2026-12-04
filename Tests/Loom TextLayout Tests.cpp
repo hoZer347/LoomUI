@@ -293,4 +293,14 @@ TEST_SUITE("Loom TextLayout")
 	};
 
 	#pragma endregion
+	TEST_CASE("a figure is a local drive file, never a network, device or rooted path")
+	{
+		for (const std::string_view path : { "//server/share/b.png", "//?/C:/b.png", "//./C:/b.png", "/b.png", "C:/b.png:hidden.png" })
+		{
+			const std::vector<Paragraph> parsed = ParseMarkdown("![a](" + std::string(path) + ")");
+
+			REQUIRE(parsed.size() == 1);
+			CHECK_MESSAGE(IsFigure(parsed[0]) == false, path);
+		};
+	};
 };

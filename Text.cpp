@@ -88,6 +88,32 @@ namespace Loom::Text
 		return slash(path[0]) || (path.size() >= drive_length && std::isalpha((unsigned char)path[0]) && path[1] == ':' && slash(path[2]));
 	};
 
+	bool IsPlainName(std::string_view name)
+	{
+		constexpr std::string_view refused = "/\\:*?\"<>|";
+		constexpr unsigned char first_printable = ' ';
+
+		return !name.empty()
+			&& name.back() != '.'
+			&& name.back() != ' '
+			&& std::ranges::none_of(name, [refused](char c) { return (unsigned char)c < first_printable || refused.find(c) != std::string_view::npos; });
+	};
+
+	bool IsLocalDrivePath(std::string_view path)
+	{
+		constexpr size_t drive_length = 3;
+
+		const auto slash = [](char c) { return c == '/' || c == '\\'; };
+
+		return path.size() > drive_length
+			&& std::isalpha((unsigned char)path[0])
+			&& path[1] == ':'
+			&& slash(path[2])
+			&& !slash(path[3])
+			&& path.find(':', 2) == std::string_view::npos
+			&& path.find('?') == std::string_view::npos;
+	};
+
 	std::optional<int64_t> ParseTime(const std::string& text)
 	{
 		size_t at = 0;

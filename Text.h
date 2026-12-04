@@ -42,6 +42,13 @@ namespace Loom::Text
 	// A path that starts with a slash or backslash, or with a drive letter, a colon and a slash or backslash.
 	bool IsAbsolutePath(std::string_view path);
 
+	// A single file or folder name that joins under a folder and stays in it: not empty, no separator, colon, wildcard,
+	// control character or other character Windows refuses, and no trailing dot or space, which Windows drops so ".." could be "...".
+	bool IsPlainName(std::string_view name);
+
+	// A drive letter, a colon and a slash or backslash, then no further colon or question mark: never a network, device or stream path.
+	bool IsLocalDrivePath(std::string_view path);
+
 	// Milliseconds since the Unix epoch of an ISO 8601 time as "2025-01-31T23:59:59.123Z", with a space or a "T" before the time,
 	// optional fraction and a "Z" or "+hh:mm" offset. Nothing when it reads otherwise or is no date.
 	std::optional<int64_t> ParseTime(const std::string& text);

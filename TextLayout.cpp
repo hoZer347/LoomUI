@@ -177,7 +177,7 @@ namespace Loom::TextLayout
 
 				const std::string path = FigureFile(text.substr(pathBegin, pathEnd - pathBegin));
 
-				if (Text::IsAbsolutePath(path) && Images::IsImageFile(path))
+				if (Text::IsLocalDrivePath(path) && Images::IsImageFile(path))
 				{
 					figure = { at, pathBegin, pathEnd, close + 1 };
 					return true;

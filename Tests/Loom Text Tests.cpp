@@ -168,4 +168,28 @@ TEST_SUITE("Loom Text")
 	};
 
 	#pragma endregion
+
+	#pragma region Names and paths
+
+	TEST_CASE("a plain name joins under a folder and stays in it")
+	{
+		CHECK(Text::IsPlainName("demo-1"));
+		CHECK(Text::IsPlainName("a b.txt"));
+		CHECK(Text::IsPlainName(".hidden"));
+
+		for (const std::string_view name : { "", ".", "..", "...", ".. ", "a/b", R"(a\b)", "../a", "C:", "a:stream", "a*", "a?", "a\"b", "a<b", "a|b", "a\x01" })
+			CHECK_MESSAGE(Text::IsPlainName(name) == false, name);
+	};
+
+	TEST_CASE("a local drive path is never a network, device or stream path")
+	{
+		CHECK(Text::IsLocalDrivePath(R"(C:\Work\a.png)"));
+		CHECK(Text::IsLocalDrivePath("c:/Work/a.png"));
+
+		for (const std::string_view path : { R"(\\server\share\a.png)", "//server/share/a.png", R"(C:\\server\a.png)", R"(\\?\C:\a.png)", R"(\\.\PhysicalDrive0)",
+			R"(\\?\UNC\server\share\a.png)", R"(C:\a.png:hidden)", "C:a.png", R"(C:\)", R"(\Work\a.png)", "/Work/a.png", R"(Work\a.png)", "" })
+			CHECK_MESSAGE(Text::IsLocalDrivePath(path) == false, path);
+	};
+
+	#pragma endregion
 }
