@@ -3,6 +3,8 @@
 # clang-cl comes from -LlvmFolder (an LLVM folder or its bin), then Visual Studio's own
 # LLVM, then PATH, then the newest %LOCALAPPDATA%\llvm-*\bin. Without one, it warns and returns 'msvc'.
 # Get-BuildJobs: the parallel compile jobs, 80% of the logical processors and at least one.
+# Enter-BuildLock: waits until no other build holds -Folder, then holds it until the returned stream is
+# disposed or the process ends, so two builds never share one Ninja tree and lose its header deps.
 
 $script:VisualStudioInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
 
@@ -59,6 +61,38 @@ $cpuShare = 0.8
 function Get-BuildJobs([int] $Processors = [Environment]::ProcessorCount)
 {
     return [Math]::Max(1, [int][Math]::Floor($Processors * $cpuShare))
+}
+
+$script:BuildLockName = '.build-lock'
+$script:BuildLockTimeoutSeconds = 3600
+$script:BuildLockPollMilliseconds = 500
+
+function Enter-BuildLock([string] $Folder, [int] $TimeoutSeconds = $script:BuildLockTimeoutSeconds)
+{
+    New-Item -ItemType Directory -Force $Folder | Out-Null
+    $path = Join-Path $Folder $script:BuildLockName
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $told = $false
+
+    while ($true)
+    {
+        try
+        {
+            return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
+        catch [IO.IOException]
+        {
+            if ((Get-Date) -ge $deadline) { throw "Another build held $Folder for $TimeoutSeconds seconds." }
+
+            if (-not $told)
+            {
+                Write-Host "Waiting for another build of $Folder to finish."
+                $told = $true
+            }
+
+            Start-Sleep -Milliseconds $script:BuildLockPollMilliseconds
+        }
+    }
 }
 
 function Add-ToPath([string] $folder, [string] $program)
