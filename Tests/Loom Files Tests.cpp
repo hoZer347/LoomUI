@@ -1,8 +1,10 @@
 #include "doctest.h"
 
 #include "Files.h"
+#include "Testing/Access.h"
 #include "Testing/TempFolder.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <optional>
@@ -15,6 +17,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <sddl.h>
 
 using Loom::Testing::ReadBytes;
 using Loom::Testing::TempFolder;
@@ -90,6 +93,47 @@ namespace
 	};
 
 	using Cache = Files::FolderCache<std::string>;
+
+	constexpr const wchar_t* stand_in_sid = L"S-1-5-32-546";
+	constexpr size_t granted_entries = 2;
+
+	struct Grant final
+	{
+		std::wstring sid;
+		unsigned long rights = 0;
+	};
+
+	// The allow entries of the file's access list, in order.
+	std::vector<Grant> Grants(const std::filesystem::path& file)
+	{
+		PACL list = nullptr;
+		PSECURITY_DESCRIPTOR descriptor = nullptr;
+		std::vector<Grant> grants;
+
+		if (GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &list, nullptr, &descriptor) != ERROR_SUCCESS)
+			return grants;
+
+		for (DWORD index = 0; list != nullptr && index < list->AceCount; index++)
+		{
+			void* entry = nullptr;
+			LPWSTR sid = nullptr;
+
+			if (!GetAce(list, index, &entry) || ((const ACE_HEADER*)entry)->AceType != ACCESS_ALLOWED_ACE_TYPE)
+				continue;
+
+			const auto* allowed = (const ACCESS_ALLOWED_ACE*)entry;
+
+			if (ConvertSidToStringSidW((PSID)&allowed->SidStart, &sid))
+			{
+				grants.push_back({ sid, allowed->Mask });
+				LocalFree(sid);
+			};
+		};
+
+		LocalFree(descriptor);
+
+		return grants;
+	};
 };
 
 #pragma endregion
@@ -170,6 +214,51 @@ TEST_SUITE("Loom Files")
 		const TempFolder scratch;
 
 		CHECK_FALSE(Files::WriteWhole(scratch.folder / "missing" / "whole.txt", "text"));
+	};
+
+	TEST_CASE("append whole makes a missing file, then adds after what is there")
+	{
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "appended.txt";
+
+		CHECK(Files::AppendWhole(file, "first\n"));
+		CHECK(Files::AppendWhole(file, "second\n"));
+		CHECK(ReadBytes(file) == "first\nsecond\n");
+	};
+
+	TEST_CASE("append whole into a missing folder fails")
+	{
+		const TempFolder scratch;
+
+		CHECK_FALSE(Files::AppendWhole(scratch.folder / "missing" / "appended.txt", "text"));
+	};
+
+	TEST_CASE("appends from several writers at once all reach the file whole")
+	{
+		constexpr int writers = 8;
+		constexpr int lines_each = 2000;
+		constexpr std::string_view line = "a line long enough to straddle a racing append\n";
+
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "shared.txt";
+		std::vector<std::thread> threads;
+
+		for (int writer = 0; writer < writers; writer++)
+			threads.emplace_back([&file, line]()
+				{
+					for (int written = 0; written < lines_each; written++)
+						Files::AppendWhole(file, line);
+				});
+
+		for (std::thread& thread : threads)
+			thread.join();
+
+		std::string expected;
+
+		for (int written = 0; written < writers * lines_each; written++)
+			expected += line;
+
+		CHECK(ReadBytes(file) == expected);
 	};
 
 	TEST_CASE("write atomic creates the folders, writes the text and leaves no partial")
@@ -606,6 +695,115 @@ TEST_SUITE("Loom Files")
 
 		CHECK(cache.Scan(one.folder, All, counted.Parse(), true) == std::vector<std::string>{ "one" });
 		CHECK(cache.Scan(two.folder, All, counted.Parse(), true) == std::vector<std::string>{ "two" });
+	};
+
+	#pragma endregion
+	TEST_CASE("sealed text is not the text, and unseals to it")
+	{
+		const std::string secret = "a-bot-token";
+		const std::string sealed = Files::Seal(secret);
+
+		REQUIRE(!sealed.empty());
+		CHECK(sealed.find(secret) == std::string::npos);
+		CHECK(Files::Unseal(sealed) == secret);
+		CHECK(Files::Unseal(secret).empty());
+		CHECK(Files::Seal("").empty());
+		CHECK(Files::Unseal("").empty());
+	};
+
+	TEST_CASE("a user-only atomic write lets in the signed-in user alone, and a plain one the folder's")
+	{
+		const TempFolder temp;
+		const std::filesystem::path guarded = temp.folder / "guarded.json";
+		const std::filesystem::path plain = temp.folder / "plain.json";
+
+		REQUIRE(Files::WriteAtomic(guarded, "secret", { .userOnly = true }));
+		REQUIRE(Files::WriteAtomic(plain, "open"));
+
+		CHECK(Testing::IsUserOnly(guarded));
+		CHECK_FALSE(Testing::IsUserOnly(plain));
+		CHECK(Testing::ReadBytes(guarded) == "secret");
+	};
+
+	#pragma region Access
+
+	TEST_CASE("the current user's SID is well-formed SID text")
+	{
+		const std::wstring sid = Files::CurrentUserSid();
+
+		REQUIRE(!sid.empty());
+		CHECK(sid.starts_with(L"S-1-"));
+		CHECK(Files::IsSidText(sid));
+	};
+
+	TEST_CASE("only well-formed SIDs are SID text")
+	{
+		CHECK(Files::IsSidText(stand_in_sid));
+		CHECK_FALSE(Files::IsSidText(L""));
+		CHECK_FALSE(Files::IsSidText(L"nobody"));
+		CHECK_FALSE(Files::IsSidText(L"S-1-x"));
+		CHECK_FALSE(Files::IsSidText(L"S-1-5-32-546)(A;;GA;;;WD"));
+		CHECK_FALSE(Files::IsSidText(L"WD"));
+		CHECK_FALSE(Files::IsSidText(L"BA"));
+		CHECK_FALSE(Files::IsSidText(L"CO"));
+	};
+
+	TEST_CASE("an access list is protected and gives each SID its rights alone")
+	{
+		const std::wstring owner = Files::CurrentUserSid();
+		const std::wstring list = Files::AccessList({ { owner, FILE_ALL_ACCESS }, { stand_in_sid, FILE_GENERIC_READ } });
+
+		CHECK(list == L"D:P(A;;0x1F01FF;;;" + owner + L")(A;;0x120089;;;" + stand_in_sid + L")");
+		CHECK(Files::ListedAccess(list).Attributes() != nullptr);
+	};
+
+	TEST_CASE("an access list with a malformed SID or none is empty, so nothing can be smuggled into it")
+	{
+		CHECK(Files::AccessList({ }).empty());
+		CHECK(Files::AccessList({ { L"S-1-5-32-546)(A;;GA;;;WD", FILE_GENERIC_READ } }).empty());
+		CHECK(Files::AccessList({ { stand_in_sid, FILE_GENERIC_READ }, { L"WD", FILE_ALL_ACCESS } }).empty());
+	};
+
+	TEST_CASE("listed access from SDDL that does not parse has no attributes")
+	{
+		Files::ListedAccess broken(L"D:P(nonsense)");
+		Files::ListedAccess none(L"");
+
+		CHECK(broken.Attributes() == nullptr);
+		CHECK(broken.Descriptor() == nullptr);
+		CHECK(none.Attributes() == nullptr);
+	};
+
+	TEST_CASE("setting an access list replaces the folder's with it")
+	{
+		const TempFolder temp;
+		const std::filesystem::path file = temp.folder / "listed.txt";
+		WriteBytes(file, "listed");
+
+		REQUIRE(Files::SetAccessList(file, Files::AccessList({ { Files::CurrentUserSid(), FILE_ALL_ACCESS } })));
+
+		CHECK(Testing::IsUserOnly(file));
+		CHECK_FALSE(Files::SetAccessList(file, L"D:P(nonsense)"));
+		CHECK(Testing::IsUserOnly(file));
+	};
+
+	TEST_CASE("granting access adds the SID's entry and keeps the rest")
+	{
+		const TempFolder temp;
+		const std::filesystem::path file = temp.folder / "granted.txt";
+		WriteBytes(file, "granted");
+		REQUIRE(Files::SetAccessList(file, Files::AccessList({ { Files::CurrentUserSid(), FILE_ALL_ACCESS } })));
+
+		REQUIRE(Files::GrantAccess(file, stand_in_sid, FILE_GENERIC_READ));
+
+		const std::vector<Grant> grants = Grants(file);
+		REQUIRE(grants.size() == granted_entries);
+		CHECK(std::ranges::count_if(grants, [](const Grant& grant) { return grant.sid == stand_in_sid && grant.rights == FILE_GENERIC_READ; }) == 1);
+		CHECK(std::ranges::count_if(grants, [](const Grant& grant) { return grant.sid == Files::CurrentUserSid() && grant.rights == FILE_ALL_ACCESS; }) == 1);
+
+		REQUIRE(Files::GrantAccess(file, stand_in_sid, FILE_GENERIC_READ));
+		CHECK(Grants(file).size() == granted_entries);
+		CHECK_FALSE(Files::GrantAccess(file, L"nobody", FILE_GENERIC_READ));
 	};
 
 	#pragma endregion

@@ -6,10 +6,12 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -37,6 +39,68 @@ namespace Loom::Files
 		const std::string& text,
 		bool flush = true);
 
+	// Adds the text at the end of the file, made if missing, in one append-only write, so text from other
+	// writers appending at the same time is never overwritten. False when it could not be written whole.
+	bool AppendWhole(
+		const std::filesystem::path& file,
+		std::string_view text);
+
+	// The SID of the account this process runs as, as text. Empty when it cannot be read.
+	std::wstring CurrentUserSid();
+
+	// The SDDL of a protected access list that gives this process's account full control and nobody else any.
+	// Empty when the account cannot be read.
+	std::wstring UserOnlyList();
+
+	// Whether the text is a well-formed SID such as S-1-5-32-546.
+	bool IsSidText(const std::wstring& sid);
+
+	// The SDDL of a protected access list that gives each SID the rights beside it, and nobody else any.
+	// Empty when a SID is malformed or there are none.
+	std::wstring AccessList(const std::vector<std::pair<std::wstring, unsigned long>>& sidRights);
+
+	/**
+	* Loom::Files::ListedAccess
+	* - A security attributes pointer for CreateFile, CreateNamedPipe, CreateEvent and the like, made from an SDDL
+	*   and owned for as long as it lives. Null when the SDDL did not parse
+	*/
+	class ListedAccess final
+	{
+	public:
+		explicit ListedAccess(const std::wstring& sddl);
+		~ListedAccess();
+
+		ListedAccess(const ListedAccess&) = delete;
+		ListedAccess& operator=(const ListedAccess&) = delete;
+
+		void* Attributes();
+
+		// The security descriptor for SetKernelObjectSecurity and the like, null when there is none.
+		void* Descriptor();
+
+	private:
+		struct State;
+
+		std::unique_ptr<State> m_state;
+	};
+
+	// Replaces the item's access list with the SDDL's, protected from the folder's. False when it could not be set.
+	bool SetAccessList(
+		const std::filesystem::path& item,
+		const std::wstring& sddl);
+
+	// Adds an allow entry for the SID to the item's access list, ahead of its inherited entries, keeping the rest. False when it could not be set.
+	bool GrantAccess(
+		const std::filesystem::path& item,
+		const std::wstring& sid,
+		unsigned long rights);
+
+	// Text only the signed-in user on this machine can read back: DPAPI at user scope. Empty on failure, and so for empty text.
+	std::string Seal(const std::string& text);
+
+	// What Seal made from the text. Empty when it was sealed for another user or machine, or is not sealed text.
+	std::string Unseal(const std::string& sealed);
+
 	struct AtomicWrite final
 	{
 		// Written beside the file as "<file>.<process id>.tmp" when empty.
@@ -51,6 +115,9 @@ namespace Loom::Files
 
 		// When false, an existing file is never replaced: the write fails and the first writer's file stays.
 		bool replace = true;
+
+		// The partial file, and so the file it becomes, is made with a user-only access list, not the folder's. The write fails when none can be made.
+		bool userOnly = false;
 	};
 
 	// Creates the file's folder, writes a partial file and moves it over the file. The partial does not outlive a failure.

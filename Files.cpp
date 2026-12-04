@@ -3,11 +3,18 @@
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <sddl.h>
+#include <aclapi.h>
+#include <wincrypt.h>
+#include <dpapi.h>
 
 
 namespace Loom::Files
@@ -17,6 +24,9 @@ namespace Loom::Files
 		constexpr std::chrono::milliseconds replace_retry{ 1 };
 		constexpr const char* partial_extension = ".tmp";
 		constexpr char carriage_return = '\r';
+
+		constexpr size_t sddl_mask_digits = 12;
+		constexpr std::wstring_view sid_prefix = L"S-1-";
 	};
 
 	std::string ReadWhole(const std::filesystem::path& file)
@@ -43,21 +53,253 @@ namespace Loom::Files
 		return lines;
 	};
 
+	std::wstring CurrentUserSid()
+	{
+		HANDLE token = nullptr;
+
+		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+			return { };
+
+		DWORD size = 0;
+		GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+
+		std::vector<BYTE> user(size);
+		LPWSTR sid = nullptr;
+		std::wstring text;
+
+		if (size != 0
+			&& GetTokenInformation(token, TokenUser, user.data(), size, &size)
+			&& ConvertSidToStringSidW(((TOKEN_USER*)user.data())->User.Sid, &sid))
+		{
+			text = sid;
+			LocalFree(sid);
+		};
+
+		CloseHandle(token);
+
+		return text;
+	};
+
+	bool IsSidText(const std::wstring& sid)
+	{
+		if (!sid.starts_with(sid_prefix)
+			|| sid.find_first_not_of(L"0123456789-", sid_prefix.size()) != std::wstring::npos)
+			return false;
+
+		PSID parsed = nullptr;
+
+		if (!ConvertStringSidToSidW(sid.c_str(), &parsed))
+			return false;
+
+		LocalFree(parsed);
+
+		return true;
+	};
+
+	std::wstring AccessList(const std::vector<std::pair<std::wstring, unsigned long>>& sidRights)
+	{
+		if (sidRights.empty())
+			return { };
+
+		std::wstring list = L"D:P";
+
+		for (const auto& [sid, rights] : sidRights)
+		{
+			if (!IsSidText(sid))
+				return { };
+
+			wchar_t mask[sddl_mask_digits]{ };
+			swprintf_s(mask, L"0x%lX", rights);
+			list += std::wstring(L"(A;;") + mask + L";;;" + sid + L")";
+		};
+
+		return list;
+	};
+
+	std::wstring UserOnlyList()
+	{
+		const std::wstring sid = CurrentUserSid();
+
+		return sid.empty() ? std::wstring() : AccessList({ { sid, FILE_ALL_ACCESS } });
+	};
+
+	struct ListedAccess::State final
+	{
+		~State()
+		{
+			LocalFree(descriptor);
+		};
+
+		PSECURITY_DESCRIPTOR descriptor = nullptr;
+		SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE };
+	};
+
+	ListedAccess::ListedAccess(const std::wstring& sddl) :
+		m_state(std::make_unique<State>())
+	{
+		if (sddl.empty() || !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &m_state->descriptor, nullptr))
+			return;
+
+		m_state->attributes.lpSecurityDescriptor = m_state->descriptor;
+	};
+
+	ListedAccess::~ListedAccess() = default;
+
+	void* ListedAccess::Attributes()
+	{
+		return m_state->descriptor != nullptr ? &m_state->attributes : nullptr;
+	};
+
+	void* ListedAccess::Descriptor()
+	{
+		return m_state->descriptor;
+	};
+
+	bool SetAccessList(
+		const std::filesystem::path& item,
+		const std::wstring& sddl)
+	{
+		ListedAccess access(sddl);
+		BOOL present = FALSE;
+		BOOL defaulted = FALSE;
+		PACL list = nullptr;
+
+		if (access.Descriptor() == nullptr || !GetSecurityDescriptorDacl(access.Descriptor(), &present, &list, &defaulted) || !present)
+			return false;
+
+		std::wstring path = item.wstring();
+
+		return SetNamedSecurityInfoW(
+			path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, list, nullptr) == ERROR_SUCCESS;
+	};
+
+	bool GrantAccess(
+		const std::filesystem::path& item,
+		const std::wstring& sid,
+		unsigned long rights)
+	{
+		PSID parsed = nullptr;
+
+		if (!ConvertStringSidToSidW(sid.c_str(), &parsed))
+			return false;
+
+		std::wstring path = item.wstring();
+		PACL current = nullptr;
+		PSECURITY_DESCRIPTOR descriptor = nullptr;
+		bool granted = false;
+
+		if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &current, nullptr, &descriptor) == ERROR_SUCCESS)
+		{
+			EXPLICIT_ACCESSW entry{ };
+			entry.grfAccessPermissions = rights;
+			entry.grfAccessMode = SET_ACCESS;
+			entry.grfInheritance = NO_INHERITANCE;
+			entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+			entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+			entry.Trustee.ptstrName = (LPWSTR)parsed;
+
+			PACL updated = nullptr;
+
+			if (SetEntriesInAclW(1, &entry, current, &updated) == ERROR_SUCCESS)
+			{
+				granted = SetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr) == ERROR_SUCCESS;
+				LocalFree(updated);
+			};
+		};
+
+		LocalFree(descriptor);
+		LocalFree(parsed);
+
+		return granted;
+	};
+
+	std::string Seal(const std::string& text)
+	{
+		if (text.empty())
+			return { };
+
+		DATA_BLOB plain{ (DWORD)text.size(), (BYTE*)text.data() };
+		DATA_BLOB sealed{ };
+
+		if (!CryptProtectData(&plain, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &sealed))
+			return { };
+
+		std::string result((const char*)sealed.pbData, sealed.cbData);
+		LocalFree(sealed.pbData);
+
+		return result;
+	};
+
+	std::string Unseal(const std::string& sealed)
+	{
+		if (sealed.empty())
+			return { };
+
+		DATA_BLOB protectedBlob{ (DWORD)sealed.size(), (BYTE*)sealed.data() };
+		DATA_BLOB plain{ };
+
+		if (!CryptUnprotectData(&protectedBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain))
+			return { };
+
+		std::string result((const char*)plain.pbData, plain.cbData);
+		SecureZeroMemory(plain.pbData, plain.cbData);
+		LocalFree(plain.pbData);
+
+		return result;
+	};
+
+	namespace
+	{
+		bool WriteSecured(
+			const std::filesystem::path& file,
+			const std::string& text,
+			bool flush,
+			SECURITY_ATTRIBUTES* attributes)
+		{
+			const HANDLE handle = CreateFileW(
+				file.c_str(), GENERIC_WRITE, 0, attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+			if (handle == INVALID_HANDLE_VALUE)
+				return false;
+
+			DWORD written = 0;
+			const bool whole = WriteFile(handle, text.data(), (DWORD)text.size(), &written, nullptr)
+				&& written == text.size()
+				&& (!flush || FlushFileBuffers(handle));
+
+			CloseHandle(handle);
+
+			return whole;
+		};
+	};
+
 	bool WriteWhole(
 		const std::filesystem::path& file,
 		const std::string& text,
 		bool flush)
 	{
+		return WriteSecured(file, text, flush, nullptr);
+	};
+
+	bool AppendWhole(
+		const std::filesystem::path& file,
+		std::string_view text)
+	{
 		const HANDLE handle = CreateFileW(
-			file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			file.c_str(),
+			FILE_APPEND_DATA,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr,
+			OPEN_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL,
+			nullptr);
 
 		if (handle == INVALID_HANDLE_VALUE)
 			return false;
 
 		DWORD written = 0;
 		const bool whole = WriteFile(handle, text.data(), (DWORD)text.size(), &written, nullptr)
-			&& written == text.size()
-			&& (!flush || FlushFileBuffers(handle));
+			&& written == text.size();
 
 		CloseHandle(handle);
 
@@ -82,7 +324,18 @@ namespace Loom::Files
 			partial += "." + std::to_string(GetCurrentProcessId()) + partial_extension;
 		};
 
-		if (!WriteWhole(partial, text, how.flush))
+		ListedAccess access(how.userOnly ? UserOnlyList() : std::wstring());
+		SECURITY_ATTRIBUTES* const attributes = (SECURITY_ATTRIBUTES*)access.Attributes();
+
+		if (how.userOnly)
+		{
+			if (attributes == nullptr)
+				return false;
+
+			std::filesystem::remove(partial, code);
+		};
+
+		if (!WriteSecured(partial, text, how.flush, attributes))
 		{
 			std::filesystem::remove(partial, code);
 
