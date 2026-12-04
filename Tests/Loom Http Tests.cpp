@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -26,6 +27,8 @@ namespace
 	constexpr int request_buffer_size = 4096;
 	constexpr int backlog = 1;
 	constexpr const char* loopback_address = "127.0.0.1";
+	constexpr std::string_view http_scheme = "http";
+	constexpr std::string_view plain_socket_scheme = "ws";
 	constexpr std::string_view header_end = "\r\n\r\n";
 	constexpr std::string_view length_prefix = "Content-Length: ";
 	constexpr std::string_view reply_text =
@@ -74,6 +77,11 @@ namespace
 			return m_request;
 		};
 
+		bool Accepted() const
+		{
+			return m_accepted;
+		};
+
 	private:
 		void Serve()
 		{
@@ -81,6 +89,8 @@ namespace
 
 			if (client == INVALID_SOCKET)
 				return;
+
+			m_accepted = true;
 
 			char buffer[request_buffer_size];
 
@@ -115,6 +125,7 @@ namespace
 		SOCKET m_listener = INVALID_SOCKET;
 		int m_port = 0;
 		std::string m_request;
+		std::atomic<bool> m_accepted = false;
 		std::thread m_thread;
 	};
 
@@ -214,5 +225,16 @@ TEST_SUITE("Loom Http")
 		CHECK(!socket.Open(unresolvable_socket_url));
 		CHECK(!socket.Open(""));
 		CHECK(!socket.Receive(std::chrono::milliseconds(0)).has_value());
+	};
+
+	TEST_CASE("a web socket never opens on a plain ws address")
+	{
+		const Loopback server;
+		Http::WebSocket socket({ .agent = test_agent, .connectTimeoutMs = short_timeout_ms, .handshakeTimeoutMs = short_timeout_ms });
+		std::string url = server.Url();
+		url.replace(0, http_scheme.size(), plain_socket_scheme);
+
+		CHECK(!socket.Open(url));
+		CHECK(!server.Accepted());
 	};
 }

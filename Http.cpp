@@ -26,11 +26,8 @@ namespace Loom::Http
 		constexpr DWORD no_timeout = 0;
 		constexpr size_t receive_chunk = 16 * 1024;
 		constexpr std::string_view websocket_secure = "wss://";
-		constexpr std::string_view websocket_plain = "ws://";
 		constexpr std::string_view http_secure = "https";
-		constexpr std::string_view http_plain = "http";
 		constexpr size_t secure_scheme_cut = 3;
-		constexpr size_t plain_scheme_cut = 2;
 
 		struct CloseInternet
 		{
@@ -285,12 +282,11 @@ namespace Loom::Http
 	{
 		Close();
 
-		std::string text = url;
+		if (url.rfind(websocket_secure, 0) != 0)
+			return false;
 
-		if (text.rfind(websocket_secure, 0) == 0)
-			text.replace(0, secure_scheme_cut, http_secure);
-		else if (text.rfind(websocket_plain, 0) == 0)
-			text.replace(0, plain_scheme_cut, http_plain);
+		std::string text = url;
+		text.replace(0, secure_scheme_cut, http_secure);
 
 		const std::optional<Address> address = Crack(text);
 

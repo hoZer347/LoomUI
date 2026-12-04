@@ -79,7 +79,7 @@ namespace Loom::Http
 
 	/**
 	* Loom::Http::WebSocket
-	* - Text messages over a ws or wss address, each read whole off a thread of its own
+	* - Text messages over a wss address, and nothing opens on any other scheme, each read whole off a thread of its own
 	* - Safe to use from two threads, one reading and one writing
 	*/
 	class WebSocket final
