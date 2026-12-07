@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <utility>
 
 
 namespace Loom::Images
@@ -28,6 +30,7 @@ namespace Loom::Images
 		constexpr uintmax_t read_limit = 64 * 1024 * 1024;
 
 		constexpr std::string_view gif_media = "image/gif";
+		constexpr std::string_view gif_mark = "GIF8";
 		constexpr std::string_view webp_media = "image/webp";
 		constexpr std::string_view mp4_media = "video/mp4";
 		constexpr std::string_view webm_media = "video/webm";
@@ -75,19 +78,141 @@ namespace Loom::Images
 			return factory;
 		};
 
-		ComPtr<IWICBitmapFrameDecode> FirstFrame(IWICImagingFactory& factory, const std::string& bytes)
+		ComPtr<IWICBitmapDecoder> DecoderOf(IWICImagingFactory& factory, const std::string& bytes)
 		{
 			ComPtr<IWICStream> stream;
 			ComPtr<IWICBitmapDecoder> decoder;
-			ComPtr<IWICBitmapFrameDecode> frame;
 
 			if (FAILED(factory.CreateStream(&stream)) ||
 				FAILED(stream->InitializeFromMemory((BYTE*)bytes.data(), (DWORD)bytes.size())) ||
-				FAILED(factory.CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-				FAILED(decoder->GetFrame(0, &frame)))
+				FAILED(factory.CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)))
+				return nullptr;
+
+			return decoder;
+		};
+
+		ComPtr<IWICBitmapFrameDecode> FirstFrame(IWICImagingFactory& factory, const std::string& bytes)
+		{
+			const ComPtr<IWICBitmapDecoder> decoder = DecoderOf(factory, bytes);
+			ComPtr<IWICBitmapFrameDecode> frame;
+
+			if (!decoder || FAILED(decoder->GetFrame(0, &frame)))
 				return nullptr;
 
 			return frame;
+		};
+
+		bool Number(IWICMetadataQueryReader* reader, const wchar_t* name, UINT& value)
+		{
+			PROPVARIANT variant;
+			PropVariantInit(&variant);
+
+			if (reader == nullptr || FAILED(reader->GetMetadataByName(name, &variant)))
+				return false;
+
+			bool found = true;
+
+			switch (variant.vt)
+			{
+			case VT_UI1:
+				value = variant.bVal;
+				break;
+			case VT_UI2:
+				value = variant.uiVal;
+				break;
+			case VT_UI4:
+				value = variant.ulVal;
+				break;
+			default:
+				found = false;
+			};
+
+			PropVariantClear(&variant);
+
+			return found;
+		};
+
+		// The size a GIF shows at, which is its logical screen: a frame is only the part of it that changed.
+		bool CanvasSize(IWICBitmapDecoder& decoder, UINT& width, UINT& height)
+		{
+			ComPtr<IWICMetadataQueryReader> reader;
+
+			return SUCCEEDED(decoder.GetMetadataQueryReader(&reader))
+				&& Number(reader.Get(), L"/logscrdesc/Width", width)
+				&& Number(reader.Get(), L"/logscrdesc/Height", height)
+				&& width != 0
+				&& height != 0;
+		};
+
+		// How many times the file plays: 0 is without end. A GIF with no loop extension plays once,
+		// and one with a count of n plays n more times after the first.
+		int Plays(IWICBitmapDecoder& decoder)
+		{
+			constexpr size_t name_length = 8;
+			constexpr char netscape_name[] = "NETSCAPE";
+			constexpr char animexts_name[] = "ANIMEXTS";
+			constexpr int loop_block = 1;
+			constexpr size_t counted_block = 3;
+			constexpr int byte_shift = 8;
+
+			ComPtr<IWICMetadataQueryReader> reader;
+			PROPVARIANT application;
+			PropVariantInit(&application);
+
+			if (FAILED(decoder.GetMetadataQueryReader(&reader)) ||
+				FAILED(reader->GetMetadataByName(L"/appext/application", &application)))
+				return 1;
+
+			const bool looping = application.vt == (VT_UI1 | VT_VECTOR)
+				&& application.caub.cElems >= name_length
+				&& (std::memcmp(application.caub.pElems, netscape_name, name_length) == 0
+					|| std::memcmp(application.caub.pElems, animexts_name, name_length) == 0);
+
+			PropVariantClear(&application);
+
+			PROPVARIANT data;
+			PropVariantInit(&data);
+
+			if (!looping || FAILED(reader->GetMetadataByName(L"/appext/data", &data)))
+				return 1;
+
+			int plays = 1;
+
+			if (data.vt == (VT_UI1 | VT_VECTOR))
+			{
+				// WIC hands the data block with its length byte in front, though not always.
+				const ULONG count = data.caub.cElems;
+				const BYTE* const bytes = data.caub.pElems;
+				const size_t at = count >= counted_block + 1 && bytes[0] == counted_block && bytes[1] == loop_block ? 2
+					: count >= counted_block && bytes[0] == loop_block ? 1
+					: count;
+
+				if (at + 2 <= count)
+				{
+					const int loops = bytes[at] | bytes[at + 1] << byte_shift;
+					plays = loops == 0 ? 0 : loops + 1;
+				};
+			};
+
+			PropVariantClear(&data);
+
+			return plays;
+		};
+
+		Region Joined(const Region& first, const Region& second)
+		{
+			if (first.width == 0 || first.height == 0)
+				return second;
+
+			if (second.width == 0 || second.height == 0)
+				return first;
+
+			const int left = std::min(first.x, second.x);
+			const int top = std::min(first.y, second.y);
+			const int right = std::max(first.x + first.width, second.x + second.width);
+			const int bottom = std::max(first.y + first.height, second.y + second.height);
+
+			return { left, top, right - left, bottom - top };
 		};
 
 		bool Convert(IWICImagingFactory& factory, IWICBitmapSource* frame, int side, Pixels& pixels)
@@ -311,7 +436,6 @@ namespace Loom::Images
 	{
 		constexpr std::string_view png_mark = "\x89PNG";
 		constexpr std::string_view jpeg_mark = "\xFF\xD8\xFF";
-		constexpr std::string_view gif_mark = "GIF8";
 		constexpr std::string_view riff_mark = "RIFF";
 		constexpr std::string_view webp_mark = "WEBP";
 		constexpr size_t webp_offset = 8;
@@ -376,7 +500,16 @@ namespace Loom::Images
 			return false;
 		};
 
-		if (size > read_limit)
+		// A GIF's frames stay compressed in memory while it plays, so its length never makes it unreadable.
+		std::string mark(gif_mark.size(), '\0');
+
+		{
+			std::ifstream header(file, std::ios::binary);
+			header.read(mark.data(), (std::streamsize)mark.size());
+			mark.resize((size_t)header.gcount());
+		}
+
+		if (size > read_limit && mark != gif_mark)
 		{
 			error = "Image too large to read: " + Text::PathUtf8(file.filename());
 			return false;
@@ -444,28 +577,50 @@ namespace Loom::Images
 		return false;
 	};
 
-	bool MeasureBytes(const std::string& bytes, int& width, int& height, std::string& error)
+	namespace
+	{
+		bool Measured(IWICBitmapDecoder& decoder, int& width, int& height, int* frames)
+		{
+			ComPtr<IWICBitmapFrameDecode> frame;
+
+			UINT count = 1;
+			UINT wide = 0;
+			UINT high = 0;
+
+			if (FAILED(decoder.GetFrame(0, &frame)) || FAILED(frame->GetSize(&wide, &high)))
+				return false;
+
+			if (SUCCEEDED(decoder.GetFrameCount(&count)) && count > 1)
+				CanvasSize(decoder, wide, high);
+			else
+				count = 1;
+
+			width = (int)wide;
+			height = (int)high;
+
+			if (frames != nullptr)
+				*frames = (int)count;
+
+			return true;
+		};
+	};
+
+	bool MeasureBytes(const std::string& bytes, int& width, int& height, std::string& error, int* frames)
 	{
 		const ComScope com;
 		const ComPtr<IWICImagingFactory> factory = Factory();
-		const ComPtr<IWICBitmapFrameDecode> frame = factory ? FirstFrame(*factory.Get(), bytes) : nullptr;
+		const ComPtr<IWICBitmapDecoder> decoder = factory ? DecoderOf(*factory.Get(), bytes) : nullptr;
 
-		UINT wide = 0;
-		UINT high = 0;
-
-		if (!frame || FAILED(frame->GetSize(&wide, &high)))
+		if (!decoder || !Measured(*decoder.Get(), width, height, frames))
 		{
 			error = "Not an image.";
 			return false;
 		};
 
-		width = (int)wide;
-		height = (int)high;
-
 		return true;
 	};
 
-	bool Measure(const std::filesystem::path& file, int& width, int& height, std::string& error)
+	bool Measure(const std::filesystem::path& file, int& width, int& height, std::string& error, int* frames)
 	{
 		std::error_code code;
 
@@ -478,25 +633,295 @@ namespace Loom::Images
 		const ComScope com;
 		const ComPtr<IWICImagingFactory> factory = Factory();
 		ComPtr<IWICBitmapDecoder> decoder;
-		ComPtr<IWICBitmapFrameDecode> frame;
-
-		UINT wide = 0;
-		UINT high = 0;
 
 		if (!factory ||
 			FAILED(factory->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-			FAILED(decoder->GetFrame(0, &frame)) ||
-			FAILED(frame->GetSize(&wide, &high)))
+			!Measured(*decoder.Get(), width, height, frames))
 		{
 			error = "Not an image: " + Text::PathUtf8(file.filename());
 			return false;
 		};
 
-		width = (int)wide;
-		height = (int)high;
-
 		return true;
 	};
+
+	#pragma region Animation
+
+	struct Animation::State final
+	{
+		static constexpr UINT channels = 4;
+		static constexpr UINT min_delay = 2;
+		static constexpr UINT slow_delay = 10;
+		static constexpr int centisecond = 10;
+		static constexpr int keep_disposal = 1;
+		static constexpr int background_disposal = 2;
+		static constexpr int previous_disposal = 3;
+
+		std::string bytes;
+		ComPtr<IWICImagingFactory> factory;
+		ComPtr<IWICBitmapDecoder> decoder;
+		UINT frames = 0;
+		UINT next = 0;
+		int plays = 1;
+		int played = 0;
+		bool finished = false;
+		bool first = true;
+
+		int width = 0;
+		int height = 0;
+		int shownWidth = 0;
+		int shownHeight = 0;
+		std::vector<uint8_t> canvas;
+
+		Region last;
+		int lastDisposal = keep_disposal;
+		std::vector<uint8_t> kept;
+
+		bool Scaled() const
+		{
+			return shownWidth != width || shownHeight != height;
+		};
+
+		uint8_t* At(int x, int y)
+		{
+			return canvas.data() + ((size_t)y * width + x) * channels;
+		};
+
+		void Clear(const Region& region)
+		{
+			for (int y = region.y; y < region.y + region.height; ++y)
+				std::fill_n(At(region.x, y), (size_t)region.width * channels, (uint8_t)0);
+		};
+
+		void Restore(const Region& region)
+		{
+			for (int y = 0; y < region.height; ++y)
+				std::copy_n(kept.begin() + (size_t)y * region.width * channels, (size_t)region.width * channels, At(region.x, region.y + y));
+		};
+
+		void Keep(const Region& region)
+		{
+			kept.resize((size_t)region.width * region.height * channels);
+
+			for (int y = 0; y < region.height; ++y)
+				std::copy_n(At(region.x, region.y + y), (size_t)region.width * channels, kept.begin() + (size_t)y * region.width * channels);
+		};
+
+		void Draw(const Region& region, const Pixels& frame)
+		{
+			for (int y = 0; y < region.height; ++y)
+			{
+				const uint8_t* source = frame.rgba.data() + (size_t)y * frame.width * channels;
+				uint8_t* target = At(region.x, region.y + y);
+
+				for (int x = 0; x < region.width; ++x, source += channels, target += channels)
+					if (source[3] != 0)
+						std::copy_n(source, channels, target);
+			};
+		};
+
+		bool Compose(Region& dirty, int& delay)
+		{
+			if (next >= frames)
+			{
+				next = 0;
+				std::fill(canvas.begin(), canvas.end(), (uint8_t)0);
+				lastDisposal = keep_disposal;
+				dirty = { 0, 0, width, height };
+			}
+			else if (lastDisposal == background_disposal)
+			{
+				Clear(last);
+				dirty = last;
+			}
+			else if (lastDisposal == previous_disposal)
+			{
+				Restore(last);
+				dirty = last;
+			};
+
+			ComPtr<IWICBitmapFrameDecode> frame;
+			ComPtr<IWICMetadataQueryReader> reader;
+			Pixels pixels;
+
+			if (FAILED(decoder->GetFrame(next, &frame)) ||
+				!Convert(*factory.Get(), frame.Get(), INT_MAX, pixels))
+				return false;
+
+			UINT left = 0;
+			UINT top = 0;
+			UINT disposal = keep_disposal;
+			UINT centiseconds = 0;
+
+			if (SUCCEEDED(frame->GetMetadataQueryReader(&reader)))
+			{
+				Number(reader.Get(), L"/imgdesc/Left", left);
+				Number(reader.Get(), L"/imgdesc/Top", top);
+				Number(reader.Get(), L"/grctlext/Disposal", disposal);
+				Number(reader.Get(), L"/grctlext/Delay", centiseconds);
+			};
+
+			Region region{ (int)left, (int)top, pixels.width, pixels.height };
+			region.width = std::max(0, std::min(region.width, width - region.x));
+			region.height = std::max(0, std::min(region.height, height - region.y));
+
+			if (region.x >= width || region.y >= height)
+				region.width = region.height = 0;
+
+			if ((int)disposal == previous_disposal)
+				Keep(region);
+
+			Draw(region, pixels);
+
+			last = region;
+			lastDisposal = (int)disposal;
+			dirty = Joined(dirty, region);
+			delay = (int)(centiseconds < min_delay ? slow_delay : centiseconds) * centisecond;
+
+			next++;
+
+			if (next >= frames)
+			{
+				played++;
+				finished = plays != 0 && played >= plays;
+			};
+
+			return true;
+		};
+
+		bool Shown(Pixels& patch, Region& dirty)
+		{
+			if (!Scaled())
+			{
+				patch.width = dirty.width;
+				patch.height = dirty.height;
+				patch.rgba.resize((size_t)dirty.width * dirty.height * channels);
+
+				for (int y = 0; y < dirty.height; ++y)
+					std::copy_n(At(dirty.x, dirty.y + y), (size_t)dirty.width * channels, patch.rgba.begin() + (size_t)y * dirty.width * channels);
+
+				return true;
+			};
+
+			ComPtr<IWICBitmap> bitmap;
+			ComPtr<IWICBitmapScaler> scaler;
+
+			patch.width = shownWidth;
+			patch.height = shownHeight;
+			patch.rgba.resize((size_t)shownWidth * shownHeight * channels);
+			dirty = { 0, 0, shownWidth, shownHeight };
+
+			return SUCCEEDED(factory->CreateBitmapFromMemory((UINT)width, (UINT)height, GUID_WICPixelFormat32bppRGBA,
+					(UINT)width * channels, (UINT)canvas.size(), canvas.data(), &bitmap))
+				&& SUCCEEDED(factory->CreateBitmapScaler(&scaler))
+				&& SUCCEEDED(scaler->Initialize(bitmap.Get(), (UINT)shownWidth, (UINT)shownHeight, WICBitmapInterpolationModeFant))
+				&& SUCCEEDED(scaler->CopyPixels(nullptr, (UINT)shownWidth * channels, (UINT)patch.rgba.size(), patch.rgba.data()));
+		};
+	};
+
+	Animation::Animation(std::unique_ptr<State> state) :
+		m_state(std::move(state))
+	{
+	};
+
+	Animation::~Animation()
+	{
+		const ComScope com;
+
+		m_state.reset();
+	};
+
+	std::unique_ptr<Animation> Animation::Open(std::string bytes, int side)
+	{
+		// The decoder outlives this call and is used on other threads, so the multithreaded apartment has to outlive every thread's own scope.
+		[[maybe_unused]] static const bool apartment_kept = []
+		{
+			CO_MTA_USAGE_COOKIE cookie{ };
+
+			return SUCCEEDED(CoIncrementMTAUsage(&cookie));
+		}();
+
+		const ComScope com;
+
+		std::unique_ptr<State> state = std::make_unique<State>();
+		state->bytes = std::move(bytes);
+		state->factory = Factory();
+
+		UINT wide = 0;
+		UINT high = 0;
+		ComPtr<IWICBitmapFrameDecode> first;
+
+		if (!state->factory)
+			return nullptr;
+
+		state->decoder = DecoderOf(*state->factory.Get(), state->bytes);
+
+		if (!state->decoder ||
+			FAILED(state->decoder->GetFrameCount(&state->frames)) ||
+			state->frames == 0 ||
+			FAILED(state->decoder->GetFrame(0, &first)) ||
+			FAILED(first->GetSize(&wide, &high)) ||
+			wide == 0 ||
+			high == 0)
+			return nullptr;
+
+		if (state->frames > 1)
+			CanvasSize(*state->decoder.Get(), wide, high);
+
+		state->plays = Plays(*state->decoder.Get());
+		state->width = state->shownWidth = (int)wide;
+		state->height = state->shownHeight = (int)high;
+		state->canvas.resize((size_t)wide * high * State::channels);
+
+		const UINT longest = std::max(wide, high);
+
+		if (longest > (UINT)side)
+		{
+			const double scale = (double)side / longest;
+			state->shownWidth = std::max(1, (int)(wide * scale));
+			state->shownHeight = std::max(1, (int)(high * scale));
+		};
+
+		state->finished = state->frames == 1;
+
+		return std::unique_ptr<Animation>(new Animation(std::move(state)));
+	};
+
+	int Animation::Frames() const
+	{
+		return (int)m_state->frames;
+	};
+
+	bool Animation::Done() const
+	{
+		return m_state->finished;
+	};
+
+	bool Animation::Advance(Pixels& patch, Region& dirty, int& delay)
+	{
+		const ComScope com;
+
+		if (m_state->finished && !m_state->first)
+			return false;
+
+		dirty = { };
+
+		if (!m_state->Compose(dirty, delay))
+		{
+			m_state->finished = true;
+			return false;
+		};
+
+		if (m_state->first)
+		{
+			dirty = { 0, 0, m_state->width, m_state->height };
+			m_state->first = false;
+		};
+
+		return m_state->Shown(patch, dirty);
+	};
+
+	#pragma endregion
 
 	bool Resize(const Pixels& source, int width, int height, Pixels& pixels)
 	{

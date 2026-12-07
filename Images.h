@@ -27,6 +27,14 @@ namespace Loom::Images
 		std::vector<uint8_t> rgba;
 	};
 
+	struct Region
+	{
+		int x = 0;
+		int y = 0;
+		int width = 0;
+		int height = 0;
+	};
+
 	struct ClipboardImages
 	{
 		std::string bytes;
@@ -59,8 +67,44 @@ namespace Loom::Images
 
 	bool Decode(const std::filesystem::path& file, int side, Pixels& pixels, std::string& error);
 	bool DecodeBytes(const std::string& bytes, int side, Pixels& pixels, std::string& error);
-	bool Measure(const std::filesystem::path& file, int& width, int& height, std::string& error);
-	bool MeasureBytes(const std::string& bytes, int& width, int& height, std::string& error);
+
+	// The size of the first frame, or of the whole canvas for an animation. frames, when given, is the frame count.
+	bool Measure(const std::filesystem::path& file, int& width, int& height, std::string& error, int* frames = nullptr);
+	bool MeasureBytes(const std::string& bytes, int& width, int& height, std::string& error, int* frames = nullptr);
+
+	/**
+	* An animated GIF played one frame at a time, so the frames are never all in memory.
+	* - The bytes stay compressed, and each Advance composes the next frame over the canvas
+	*   by its disposal, and hands back only the changed rectangle
+	* - A delay under two centiseconds plays as ten, and the loop count is the file's, ending on the last frame
+	* - Safe to hand from one thread to another between calls, never to use from two at once
+	*/
+	class Animation final
+	{
+	public:
+		// Null when the bytes are no image. The longest side of the pictures made is taken down to side.
+		static std::unique_ptr<Animation> Open(std::string bytes, int side);
+		~Animation();
+
+		Animation(const Animation&) = delete;
+		Animation& operator=(const Animation&) = delete;
+
+		int Frames() const;
+
+		// True when done: nothing more plays, as the loop count ran out, so the last frame stays shown.
+		bool Done() const;
+
+		// Composes the next frame. patch holds the pixels of dirty within the picture, which the first call makes whole.
+		// delay is how long the composed frame shows, in milliseconds. False when nothing was composed.
+		bool Advance(Pixels& patch, Region& dirty, int& delay);
+
+	private:
+		struct State;
+
+		explicit Animation(std::unique_ptr<State> state);
+
+		std::unique_ptr<State> m_state;
+	};
 
 	// One imaging factory for a run of decodes, so each image skips making its own.
 	class ImageDecoder final
