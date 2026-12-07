@@ -9,15 +9,18 @@
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 using Loom::Testing::load_slack;
 
@@ -161,6 +164,177 @@ namespace
 			std::this_thread::sleep_for(wait_step);
 
 		return count >= wanted;
+	};
+
+	constexpr const char* animated_key = "loom:animated";
+	constexpr const char* still_key = "loom:still";
+	constexpr int gif_side = 2;
+	constexpr int gif_pixels = gif_side * gif_side;
+	constexpr int fast_delay = 2;
+	constexpr int no_delay = 0;
+	constexpr int keep = 1;
+	constexpr int clear = 2;
+	constexpr uint16_t forever = 0;
+	constexpr auto default_delay = std::chrono::milliseconds(100);
+	constexpr auto delay_floor = std::chrono::milliseconds(80);
+	constexpr auto played_out = std::chrono::milliseconds(300);
+
+	// The four colours of the test GIFs' global table, by index. see_through is drawn as transparent.
+	enum Colour : uint8_t { red, green, blue, see_through };
+
+	constexpr uint8_t table[] = { 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0 };
+	constexpr uint8_t colour_rgb[][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 } };
+
+	struct GifFrame final
+	{
+		std::vector<uint8_t> indices;
+		int left = 0;
+		int top = 0;
+		int width = gif_side;
+		int height = gif_side;
+		int delay = fast_delay;
+		int disposal = keep;
+	};
+
+	// A GIF on a 2x2 canvas, encoded by hand: a clear code before every pixel keeps each LZW code three bits wide.
+	std::string Gif(
+		const std::vector<GifFrame>& frames,
+		std::optional<uint16_t> loops)
+	{
+		constexpr uint8_t min_code_size = 2;
+		constexpr uint32_t clear_code = 4;
+		constexpr uint32_t end_code = 5;
+		constexpr int code_bits = 3;
+		constexpr uint8_t global_table = 0x91;
+		constexpr uint8_t transparent_flag = 1;
+		constexpr int disposal_shift = 2;
+		constexpr size_t block_limit = 255;
+
+		std::string bytes = "GIF89a";
+		const auto byte = [&bytes](int value) { bytes.push_back(static_cast<char>(value)); };
+		const auto word = [&byte](int value) { byte(value & 0xFF); byte(value >> 8); };
+
+		word(gif_side);
+		word(gif_side);
+		byte(global_table);
+		byte(0);
+		byte(0);
+		bytes.append(reinterpret_cast<const char*>(table), sizeof(table));
+
+		if (loops)
+		{
+			byte(0x21);
+			byte(0xFF);
+			byte(11);
+			bytes += "NETSCAPE2.0";
+			byte(3);
+			byte(1);
+			word(*loops);
+			byte(0);
+		};
+
+		for (const GifFrame& frame : frames)
+		{
+			byte(0x21);
+			byte(0xF9);
+			byte(4);
+			byte(frame.disposal << disposal_shift | transparent_flag);
+			word(frame.delay);
+			byte(see_through);
+			byte(0);
+
+			byte(0x2C);
+			word(frame.left);
+			word(frame.top);
+			word(frame.width);
+			word(frame.height);
+			byte(0);
+
+			std::string packed;
+			uint32_t pending = 0;
+			int filled = 0;
+			const auto code = [&packed, &pending, &filled](uint32_t value)
+			{
+				pending |= value << filled;
+				filled += code_bits;
+
+				while (filled >= 8)
+				{
+					packed.push_back(static_cast<char>(pending & 0xFF));
+					pending >>= 8;
+					filled -= 8;
+				};
+			};
+
+			for (const uint8_t index : frame.indices)
+			{
+				code(clear_code);
+				code(index);
+			};
+
+			code(end_code);
+
+			if (filled > 0)
+				packed.push_back(static_cast<char>(pending & 0xFF));
+
+			byte(min_code_size);
+
+			for (size_t at = 0; at < packed.size(); at += block_limit)
+			{
+				const size_t length = std::min(block_limit, packed.size() - at);
+				byte(static_cast<int>(length));
+				bytes.append(packed, at, length);
+			};
+
+			byte(0);
+		};
+
+		byte(0x3B);
+
+		return bytes;
+	};
+
+	// The texture's pixel at index, as a colour of the table, or see_through when its alpha is zero.
+	std::optional<Colour> Shown(
+		const ImTextureData& texture,
+		int index)
+	{
+		constexpr int channels = 4;
+		const uint8_t* const pixel = static_cast<const uint8_t*>(texture.Pixels) + index * channels;
+
+		if (pixel[3] == 0)
+			return see_through;
+
+		for (uint8_t colour = red; colour < see_through; colour++)
+			if (pixel[0] == colour_rgb[colour][0] && pixel[1] == colour_rgb[colour][1] && pixel[2] == colour_rgb[colour][2])
+				return static_cast<Colour>(colour);
+
+		return std::nullopt;
+	};
+
+	std::vector<std::optional<Colour>> Canvas(const ImTextureData& texture)
+	{
+		std::vector<std::optional<Colour>> canvas;
+
+		for (int index = 0; index < gif_pixels; index++)
+			canvas.push_back(Shown(texture, index));
+
+		return canvas;
+	};
+
+	using Expected = std::vector<std::optional<Colour>>;
+
+	// Draws the key each pass, as a frame loop would, until its texture shows wanted.
+	bool Plays(
+		ImageCache& cache,
+		const std::string& key,
+		const Expected& wanted)
+	{
+		return Pump(cache, [&cache, &key, &wanted]
+		{
+			const ImageCache::Entry& entry = cache.Use(key);
+			return entry.texture != nullptr && Canvas(*entry.texture) == wanted;
+		});
 	};
 
 	void Drop(const ImageCache::Entry& entry)
@@ -338,5 +512,125 @@ TEST_SUITE("Loom ImageCache")
 		CHECK(loads.Asked(slow_key) == 1);
 		CHECK(loads.Asked(loaded_key) == 0);
 		CHECK(finished == 1);
+	};
+
+	TEST_CASE("an animated GIF is measured with its frame count, and a still image has one frame")
+	{
+		Loads loads;
+		loads.Supply(animated_key, Gif({ { { red, red, red, red } }, { { green, green, green, green } }, { { blue, blue, blue, blue } } }, forever));
+		loads.Supply(still_key, Png(loaded_width, loaded_height));
+
+		ImageCache cache({ }, loads.Loader());
+
+		REQUIRE(Settled(cache, animated_key));
+		REQUIRE(Settled(cache, still_key));
+
+		CHECK(cache.Find(animated_key).frames == 3);
+		CHECK(cache.Find(animated_key).width == gif_side);
+		CHECK(cache.Find(still_key).frames == 1);
+	};
+
+	TEST_CASE("a drawn GIF plays in its texture, each frame over the last where it is not transparent, and loops")
+	{
+		const Context context;
+		Loads loads;
+		loads.Supply(animated_key, Gif({
+			{ { red, red, red, red } },
+			{ { green, see_through, see_through, blue } },
+			{ { blue }, 1, 0, 1, 1 } }, forever));
+
+		ImageCache cache({ }, loads.Loader());
+
+		CHECK(Plays(cache, animated_key, { red, red, red, red }));
+		CHECK(Plays(cache, animated_key, { green, red, red, blue }));
+		CHECK(Plays(cache, animated_key, { green, blue, red, blue }));
+		CHECK(Plays(cache, animated_key, { red, red, red, red }));
+
+		Drop(cache.Find(animated_key));
+	};
+
+	TEST_CASE("a frame that disposes to the background leaves its area transparent for the next")
+	{
+		const Context context;
+		Loads loads;
+		GifFrame cleared{ { red, red, red, red } };
+		cleared.disposal = clear;
+		loads.Supply(animated_key, Gif({ cleared, { { green }, 0, 0, 1, 1 } }, forever));
+
+		ImageCache cache({ }, loads.Loader());
+
+		CHECK(Plays(cache, animated_key, { green, see_through, see_through, see_through }));
+
+		Drop(cache.Find(animated_key));
+	};
+
+	TEST_CASE("a GIF with no loop count plays once and stays on its last frame")
+	{
+		const Context context;
+		Loads loads;
+		loads.Supply(animated_key, Gif({ { { red, red, red, red } }, { { blue, blue, blue, blue } } }, std::nullopt));
+
+		ImageCache cache({ }, loads.Loader());
+
+		REQUIRE(Plays(cache, animated_key, { blue, blue, blue, blue }));
+
+		const auto until = std::chrono::steady_clock::now() + played_out;
+
+		while (std::chrono::steady_clock::now() < until)
+		{
+			cache.Use(animated_key);
+			cache.Update();
+			std::this_thread::sleep_for(wait_step);
+		};
+
+		CHECK(Canvas(*cache.Find(animated_key).texture) == Expected{ blue, blue, blue, blue });
+
+		Drop(cache.Find(animated_key));
+	};
+
+	TEST_CASE("a drawn animation asks for a wake at its next frame, once, and a still image never does")
+	{
+		const Context context;
+		Loads loads;
+		loads.Supply(animated_key, Gif({ { { red, red, red, red }, 0, 0, gif_side, gif_side, no_delay }, { { blue, blue, blue, blue } } }, forever));
+		loads.Supply(still_key, Png(loaded_width, loaded_height));
+
+		ImageCache cache({ }, loads.Loader());
+
+		REQUIRE(Pump(cache, [&cache] { return cache.Use(still_key).texture != nullptr; }));
+		ImageCache::TakeDue();
+		cache.Use(still_key);
+		CHECK_FALSE(ImageCache::TakeDue().has_value());
+
+		REQUIRE(Plays(cache, animated_key, { red, red, red, red }));
+		ImageCache::TakeDue();
+		cache.Use(animated_key);
+
+		const auto now = std::chrono::steady_clock::now();
+		const std::optional<std::chrono::steady_clock::time_point> due = ImageCache::TakeDue();
+
+		REQUIRE(due.has_value());
+		CHECK(*due - now <= default_delay);
+		CHECK_FALSE(ImageCache::TakeDue().has_value());
+
+		Drop(cache.Find(still_key));
+		Drop(cache.Find(animated_key));
+	};
+
+	TEST_CASE("a frame with no delay shows for a tenth of a second, as browsers play it")
+	{
+		const Context context;
+		Loads loads;
+		loads.Supply(animated_key, Gif({ { { red, red, red, red }, 0, 0, gif_side, gif_side, no_delay }, { { blue, blue, blue, blue } } }, forever));
+
+		ImageCache cache({ }, loads.Loader());
+
+		REQUIRE(Plays(cache, animated_key, { red, red, red, red }));
+		const auto shown = std::chrono::steady_clock::now();
+		REQUIRE(Plays(cache, animated_key, { blue, blue, blue, blue }));
+
+		CHECK(std::chrono::steady_clock::now() - shown >= delay_floor);
+
+		Drop(cache.Find(animated_key));
 	};
 };
