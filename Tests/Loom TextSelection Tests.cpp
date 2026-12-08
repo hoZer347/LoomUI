@@ -14,6 +14,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace Loom;
@@ -307,6 +308,84 @@ namespace
 		const Testing::Headless m_screen{ Testing::Headless::Options{ .display = display } };
 		ImageCache m_images;
 	};
+
+	constexpr const char* markdown_window = "Markdown";
+	constexpr const char* markdown_id = "markdown";
+	constexpr const char* code_markdown = "run `build.ps1` first";
+	constexpr const char* strong_markdown = "**bold** words";
+	constexpr ImU32 code_back = IM_COL32(255, 255, 255, 14);
+	constexpr ImU32 strong_text = IM_COL32(255, 255, 255, 255);
+
+	// One piece of text drawn as Markdown, or as plain text to compare against.
+	struct MarkdownScreen final
+	{
+		MarkdownScreen(
+			std::string text,
+			bool markdown)
+			: m_text(std::move(text)),
+			m_markdown(markdown)
+		{
+			m_screen.Clipboard() = untouched;
+
+			for (int frame = 0; frame < settle_frames; ++frame)
+				Frame();
+		};
+
+		MarkdownScreen(const MarkdownScreen&) = delete;
+		MarkdownScreen& operator=(const MarkdownScreen&) = delete;
+
+		// Whether the last frame drew anything in colour.
+		bool Drew(ImU32 colour) const
+		{
+			const ImGuiWindow* const window = ImGui::FindWindowByName(markdown_window);
+
+			for (const ImDrawVert& vertex : window->DrawList->VtxBuffer)
+				if (vertex.col == colour)
+					return true;
+
+			return false;
+		};
+
+		void DragAcross()
+		{
+			ImGuiIO& io = m_screen.Context()->IO;
+
+			io.AddMousePosEvent(m_rect.Min.x + inset, m_rect.Min.y + inset);
+			Frame();
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+			Frame();
+			io.AddMousePosEvent(m_rect.Max.x - inset, m_rect.Max.y - inset);
+			Frame();
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+			Frame();
+		};
+
+		void Copy() { m_selection.Copy(); };
+
+		std::string& Clipboard() const { return m_screen.Clipboard(); };
+
+	private:
+		void Frame()
+		{
+			m_screen.Window(markdown_window, [this]()
+			{
+				m_selection.Begin();
+
+				if (m_markdown)
+					m_selection.Markdown(markdown_id, m_text, plain, piece_width);
+				else m_selection.Text(markdown_id, m_text, plain, piece_width);
+
+				m_rect = { ImGui::GetItemRectMin(), ImGui::GetItemRectMax() };
+				m_selection.End();
+			});
+		};
+
+		const Testing::Headless m_screen{ Testing::Headless::Options{ .display = display } };
+		const std::string m_text;
+		const bool m_markdown;
+		TextSelection m_selection;
+		ImRect m_rect{ };
+	};
 };
 
 #pragma endregion
@@ -507,6 +586,29 @@ TEST_SUITE("TextSelection")
 		screen.Frames(settle_frames);
 
 		CHECK(screen.selection.Selected() == std::string(first_text) + "\n" + second_text);
+	};
+
+	TEST_CASE("Markdown draws a code span on its background, where Text draws the backticks as they are")
+	{
+		CHECK(MarkdownScreen(code_markdown, true).Drew(code_back));
+		CHECK_FALSE(MarkdownScreen(code_markdown, false).Drew(code_back));
+	};
+
+	TEST_CASE("Markdown draws bold words in the strong colour, where Text draws them plain")
+	{
+		CHECK(MarkdownScreen(strong_markdown, true).Drew(strong_text));
+		CHECK_FALSE(MarkdownScreen(strong_markdown, false).Drew(strong_text));
+	};
+
+	TEST_CASE("Markdown text is selected by a drag and copied")
+	{
+		MarkdownScreen screen(strong_markdown, true);
+
+		screen.DragAcross();
+		screen.Copy();
+
+		CHECK(screen.Clipboard().find("bold") != std::string::npos);
+		CHECK(screen.Clipboard().find("words") != std::string::npos);
 	};
 };
 

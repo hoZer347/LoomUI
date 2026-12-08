@@ -84,6 +84,7 @@
     <ClInclude Include="Images.h" />
     <ClInclude Include="KeyedStore.h" />
     <ClInclude Include="LayoutIni.h" />
+    <ClInclude Include="LayoutPaint.h" />
     <ClInclude Include="LoomProcess.h" />
     <ClInclude Include="Placement.h" />
     <ClInclude Include="TabWindows.h" />
@@ -121,6 +122,7 @@
     <ClCompile Include="Images.cpp" />
     <ClCompile Include="KeyedStore.cpp" />
     <ClCompile Include="LayoutIni.cpp" />
+    <ClCompile Include="LayoutPaint.cpp" />
     <ClCompile Include="LoomProcess.cpp" />
     <ClCompile Include="Markdown.cpp" />
     <ClCompile Include="External\md4c\entity.c" />

@@ -1,5 +1,8 @@
 #include "TextSelection.h"
 
+#include "Browser.h"
+#include "LayoutPaint.h"
+
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -50,11 +53,21 @@ namespace Loom
 		Place(id, text, { }, FLT_MAX, 0, 0, &lineColour);
 	};
 
+	void TextSelection::Markdown(
+		const char* id,
+		std::string_view text,
+		ImU32 colour,
+		float width)
+	{
+		Place(id, text, { }, width, colour, 0, nullptr, true);
+	};
+
 	TextSelection::Cached& TextSelection::Prepare(
 		ImGuiID id,
 		std::string_view text,
 		std::string_view lead,
-		float width)
+		float width,
+		bool markdown)
 	{
 		Cached& cached = m_cached[id];
 		ImFont* const font = ImGui::GetFont();
@@ -65,7 +78,8 @@ namespace Loom
 			&& cached.width == width
 			&& cached.font == font
 			&& cached.fontSize == fontSize
-			&& cached.lead == lead;
+			&& cached.lead == lead
+			&& cached.markdown == markdown;
 
 		if (same)
 			return cached;
@@ -78,10 +92,11 @@ namespace Loom
 		cached.font = font;
 		cached.fontSize = fontSize;
 		cached.lead = lead;
+		cached.markdown = markdown;
 		cached.lineHeight = ImGui::GetTextLineHeight();
 		cached.text = lead.empty() ? std::string(text) : std::string(lead) + std::string(lead_gap) + std::string(text);
-		cached.document = Markdown::Lines(cached.text, false);
-		cached.layout = TextLayout::LayOut(cached.text, cached.document, width, cached.lineHeight, 0, measure);
+		cached.document = markdown ? Loom::Markdown::Parse(cached.text) : Loom::Markdown::Lines(cached.text, false);
+		cached.layout = TextLayout::LayOut(cached.text, cached.document, width, cached.lineHeight, markdown ? LayoutPaint::indent_width : 0, measure);
 
 		float extent = 0;
 
@@ -206,6 +221,26 @@ namespace Loom
 		};
 	};
 
+	void TextSelection::PaintMarkdown(
+		const Cached& cached,
+		ImVec2 at,
+		std::pair<size_t, size_t> selected,
+		ImU32 colour) const
+	{
+		const TextLayout::Measure measure = MeasureIn(cached.font, cached.fontSize);
+		const LayoutPaint::Look look{
+			.draw = ImGui::GetWindowDrawList(),
+			.font = cached.font,
+			.fontSize = cached.fontSize,
+			.line = cached.lineHeight,
+			.plain = colour,
+			.highlight = ImGui::GetColorU32(ImGuiCol_TextSelectedBg),
+			.measure = &measure };
+
+		LayoutPaint::Ornaments(look, cached.layout, at, { });
+		LayoutPaint::Pieces(look, cached.layout, cached.document, cached.text, at, selected);
+	};
+
 	void TextSelection::Place(
 		const char* id,
 		std::string_view text,
@@ -213,7 +248,8 @@ namespace Loom
 		float width,
 		ImU32 colour,
 		ImU32 leadColour,
-		const LineColour* lineColour)
+		const LineColour* lineColour,
+		bool markdown)
 	{
 		ImGuiWindow* const window = ImGui::GetCurrentWindow();
 
@@ -221,7 +257,7 @@ namespace Loom
 			return;
 
 		const ImGuiID piece = window->GetID(id);
-		const Cached& cached = Prepare(piece, text, lead, width);
+		const Cached& cached = Prepare(piece, text, lead, width, markdown);
 
 		m_placed.push_back(piece);
 
@@ -249,6 +285,9 @@ namespace Loom
 			m_pressed = true;
 		};
 
+		if (markdown && hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && m_anchor.piece == piece)
+			OpenLinkAt(cached, at);
+
 		if (hovered || held)
 			ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
 
@@ -257,7 +296,26 @@ namespace Loom
 		visible.ClipWith(window->ClipRect);
 		m_drawn.push_back({ piece, &cached, at, visible.Min, visible.Max });
 
-		Paint(cached, at, SelectedIn(piece, cached.text.size()), lead.size(), colour, leadColour, lineColour);
+		const std::pair<size_t, size_t> selected = SelectedIn(piece, cached.text.size());
+
+		if (markdown)
+			PaintMarkdown(cached, at, selected, colour);
+		else Paint(cached, at, selected, lead.size(), colour, leadColour, lineColour);
+	};
+
+	void TextSelection::OpenLinkAt(
+		const Cached& cached,
+		ImVec2 origin) const
+	{
+		const ImVec2 mouse = ImGui::GetMousePos();
+
+		if (OffsetIn(cached, origin, mouse) != m_anchor.offset)
+			return;
+
+		const TextLayout::Piece* const link = TextLayout::LinkAt(cached.layout, cached.document, cached.text, mouse.x - origin.x, mouse.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize));
+
+		if (link != nullptr)
+			Browser::Open(Loom::Markdown::StringOf(cached.document, link->link));
 	};
 
 	void TextSelection::Follow()

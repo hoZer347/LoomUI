@@ -43,6 +43,13 @@ namespace Loom
 			std::string_view text,
 			const LineColour& lineColour);
 
+		// Draws Markdown at the cursor as one item, wrapped to width, in the transcript's styles. A click on a web link opens it. A figure is a blank line.
+		void Markdown(
+			const char* id,
+			std::string_view text,
+			ImU32 colour,
+			float width);
+
 		void End();
 
 		// Copies the selection to the clipboard; false when nothing is selected.
@@ -70,9 +77,10 @@ namespace Loom
 			ImFont* font = nullptr;
 			float fontSize = 0;
 			std::string lead;
+			bool markdown = false;
 
 			std::string text;
-			Markdown::Document document;
+			Loom::Markdown::Document document;
 			TextLayout::Layout layout;
 			float lineHeight = 0;
 			ImVec2 size{ };
@@ -94,13 +102,15 @@ namespace Loom
 			float width,
 			ImU32 colour,
 			ImU32 leadColour,
-			const LineColour* lineColour);
+			const LineColour* lineColour,
+			bool markdown = false);
 
 		Cached& Prepare(
 			ImGuiID id,
 			std::string_view text,
 			std::string_view lead,
-			float width);
+			float width,
+			bool markdown);
 
 		void Paint(
 			const Cached& cached,
@@ -111,6 +121,12 @@ namespace Loom
 			ImU32 leadColour,
 			const LineColour* lineColour) const;
 
+		void PaintMarkdown(
+			const Cached& cached,
+			ImVec2 at,
+			std::pair<size_t, size_t> selected,
+			ImU32 colour) const;
+
 		std::pair<size_t, size_t> SelectedIn(
 			ImGuiID id,
 			size_t size) const;
@@ -119,6 +135,10 @@ namespace Loom
 			const Cached& cached,
 			ImVec2 origin,
 			ImVec2 point) const;
+
+		void OpenLinkAt(
+			const Cached& cached,
+			ImVec2 origin) const;
 
 		void Follow();
 		void Gather();
