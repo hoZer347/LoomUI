@@ -38,6 +38,9 @@ namespace
 	constexpr float widget_height = 90;
 	constexpr float grown_height = 300;
 	constexpr float row_gap = 10;
+	constexpr float narrow_width = 160;
+	constexpr float inside_bullet = 30;
+	constexpr std::string_view tooltip_prefix = "##Tooltip";
 
 	struct Item final
 	{
@@ -99,6 +102,8 @@ namespace
 
 		void Activate(size_t index) override { activated.push_back(index); };
 
+		void OpenLink(std::string_view url) override { opened.emplace_back(url); };
+
 		float DrawWidget(
 			size_t index,
 			ImVec2 at,
@@ -143,6 +148,7 @@ namespace
 		std::vector<Item> lines;
 		std::vector<size_t> toggled;
 		std::vector<size_t> activated;
+		std::vector<std::string> opened;
 		std::vector<size_t> pressed;
 		std::vector<Lead> widgets;
 		float widgetWidth = 0;
@@ -281,6 +287,22 @@ namespace
 		std::string& Clipboard() const { return m_screen.Clipboard(); };
 		float Line() const { return m_line; };
 		ImGuiMouseCursor Cursor() const { return m_screen.Context()->MouseCursor; };
+
+		// The tooltip shown this frame, else null.
+		ImGuiWindow* Tooltip() const
+		{
+			for (ImGuiWindow* const window : m_screen.Context()->Windows)
+				if (std::string_view(window->Name).starts_with(tooltip_prefix) && window->Active)
+					return window;
+
+			return nullptr;
+		};
+
+		// A point on the first line, just inside the text after lead.
+		ImVec2 After(std::string_view lead) const
+		{
+			return At({ ImGui::CalcTextSize(lead.data(), lead.data() + lead.size()).x + edge, m_line / 2 });
+		};
 
 		Rows rows;
 		TranscriptView view;
@@ -596,6 +618,118 @@ TEST_SUITE("Loom TranscriptView")
 		view.ClickAt(view.At({ 1, view.Line() / 2 }));
 
 		CHECK(view.rows.activated.empty());
+	};
+
+	#pragma endregion
+
+	#pragma region Text links
+
+	TEST_CASE("a click on a markdown link opens its URL, and a click on the words around it does not")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "see [docs](https://a.com/x?id=1) now");
+		view.Frames(settle_frames);
+
+		view.ClickAt(view.After(""));
+
+		CHECK(view.rows.opened.empty());
+
+		view.ClickAt(view.After("see "));
+
+		CHECK(view.rows.opened == std::vector<std::string>{ "https://a.com/x?id=1" });
+		CHECK(view.rows.activated.empty());
+	};
+
+	TEST_CASE("a click on a bare URL in a bullet opens it")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "- https://b.com");
+		view.Frames(settle_frames);
+
+		view.ClickAt(view.At({ inside_bullet, view.Line() / 2 }));
+
+		CHECK(view.rows.opened == std::vector<std::string>{ "https://b.com" });
+	};
+
+	TEST_CASE("a link wrapped onto later lines opens from each of them")
+	{
+		const std::string url = "https://example.com/a/long/path/that/wraps/over/several/lines/of/text";
+
+		View view;
+		view.rows.Add(Kind::Markdown, url).lead = view.Transcript()->InnerRect.GetWidth() - narrow_width;
+		view.Frames(settle_frames);
+
+		const float left = view.Transcript()->InnerRect.GetWidth() - narrow_width + edge;
+
+		REQUIRE(view.Height() > view.Line() * 3);
+
+		for (int row = 0; row < 3; ++row)
+			view.ClickAt(view.At({ left, view.Line() * (row + 0.5f) }));
+
+		CHECK(view.rows.opened == std::vector<std::string>(3, url));
+	};
+
+	TEST_CASE("a link that is not http or https never opens")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "<javascript:alert(1)>");
+		view.rows.Add(Kind::Markdown, "[a](file:///C:/Windows/notepad.exe)");
+		view.rows.Add(Kind::Markdown, "[b](ms-settings:display)");
+		view.Frames(settle_frames);
+
+		const ImVec2 first = view.After("");
+
+		for (int row = 0; row < 3; ++row)
+			view.ClickAt({ first.x, first.y + (view.Line() + row_gap) * row });
+
+		CHECK(view.rows.opened.empty());
+	};
+
+	TEST_CASE("hovering a link shows the hand and its URL, and plain words show neither")
+	{
+		const std::string url = "https://www.smogon.com/forums/goto/post?id=9728723";
+
+		View view;
+		view.rows.Add(Kind::Markdown, "see [Smogon](" + url + ")");
+		view.Frames(settle_frames);
+
+		view.Move(view.After("see "));
+		view.Frames(1);
+
+		CHECK(view.Cursor() == ImGuiMouseCursor_Hand);
+		REQUIRE(view.Tooltip() != nullptr);
+		CHECK(view.Tooltip()->ContentSize.x == doctest::Approx(ImGui::CalcTextSize(url.c_str()).x));
+
+		view.Move(view.After(""));
+
+		CHECK(view.Cursor() != ImGuiMouseCursor_Hand);
+		CHECK(view.Tooltip() == nullptr);
+	};
+
+	TEST_CASE("a drag that starts on a link selects instead of opening it")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "see [docs](https://a.com) now");
+		view.Frames(settle_frames);
+
+		view.DragFrom(view.After("see "), view.Corner());
+		view.Copy();
+
+		CHECK(view.rows.opened.empty());
+		CHECK(view.Clipboard() != untouched);
+	};
+
+	TEST_CASE("a link in a code span is plain text that does not open")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "`https://a.com`");
+		view.Frames(settle_frames);
+
+		view.ClickAt(view.After("h"));
+		view.Move(view.After("h"));
+
+		CHECK(view.rows.opened.empty());
+		CHECK(view.Cursor() != ImGuiMouseCursor_Hand);
 	};
 
 	#pragma endregion

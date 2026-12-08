@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Browser.h"
 #include "ImageCache.h"
 #include "TextLayout.h"
 #include "TextSelection.h"
@@ -75,6 +76,8 @@ namespace Loom
 			virtual void DrawLead(size_t index, ImVec2 at) const { };
 			// Draws a widget row at screen position at, width wide, and returns the height it used. Its text goes through text to be selectable.
 			virtual float DrawWidget(size_t index, ImVec2 at, float width, TextSelection& text) { return 0; };
+			// Opens a web link clicked in a row's text.
+			virtual void OpenLink(std::string_view url) { Browser::Open(url); };
 		};
 
 		// Lays out and draws the rows in a child window leaving footer below it. Working shows a moving label after the last row.
@@ -145,6 +148,8 @@ namespace Loom
 		size_t BlockAt(float y) const;
 		Caret CaretAt(ImVec2 point) const;
 		bool LinkAt(ImVec2 point, size_t& index) const;
+		// Whether a point is on a link in a row's text, and its address.
+		bool TextLink(ImVec2 point, std::string& url) const;
 		static ImVec2 BodyOffset(const Row& row);
 		static float BodyWidth(const Row& row, float width);
 		std::pair<size_t, size_t> SelectedIn(size_t index, Part part, size_t size) const;

@@ -67,6 +67,7 @@
     <ClInclude Include="App.h" />
     <ClInclude Include="AppPacing.h" />
     <ClInclude Include="AppSettings.h" />
+    <ClInclude Include="Browser.h" />
     <ClInclude Include="ChatInput.h" />
     <ClInclude Include="Chime.h" />
     <ClInclude Include="ConsoleGuard.h" />
@@ -105,6 +106,7 @@
   <ItemGroup>
     <ClCompile Include="App.cpp" />
     <ClCompile Include="AppSettings.cpp" />
+    <ClCompile Include="Browser.cpp" />
     <ClCompile Include="ChatInput.cpp" />
     <ClCompile Include="Chime.cpp" />
     <ClCompile Include="ConsoleGuard.cpp" />

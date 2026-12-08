@@ -37,6 +37,7 @@ namespace Loom
 		constexpr ImU32 added_text = IM_COL32(125, 205, 135, 255);
 		constexpr ImU32 removed_text = IM_COL32(235, 125, 125, 255);
 		constexpr ImU32 error_text = IM_COL32(235, 110, 100, 255);
+		constexpr ImU32 link_text = IM_COL32(120, 170, 240, 255);
 		constexpr float link_line_drop = 1;
 
 		using Row = TranscriptView::Row;
@@ -366,6 +367,36 @@ namespace Loom
 			point.x - offset.x, point.y - laid.top - offset.y, line, ChatInput::FontMeasure()) };
 	};
 
+	bool TranscriptView::TextLink(ImVec2 point, std::string& url) const
+	{
+		if (m_laid.empty())
+			return false;
+
+		const size_t index = BlockAt(point.y);
+
+		if (index >= m_laid.size())
+			return false;
+
+		const Row row = m_source->At(index);
+		const bool detail = IsFolding(row);
+
+		if (IsWidget(row) || (detail && !row.open))
+			return false;
+
+		const Laid& laid = m_laid[index];
+		const ImVec2 offset = detail ? DetailOrigin() : BodyOffset(row);
+		const std::string_view text = detail ? row.detail : row.text;
+		const Piece* const piece = TextLayout::LinkAt(detail ? laid.detail : laid.body, text,
+			point.x - offset.x, point.y - laid.top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure());
+
+		if (piece == nullptr)
+			return false;
+
+		url = std::string(LinkOf(text, *piece));
+
+		return true;
+	};
+
 	bool TranscriptView::LinkAt(ImVec2 point, size_t& index) const
 	{
 		if (m_laid.empty())
@@ -429,13 +460,19 @@ namespace Loom
 						if (ImGui::IsMouseHoveringRect(figure.min, figure.max))
 							Images::Open(figure.path);
 
+				std::string url;
+				const bool onText = clicked && TextLink(point, url);
+
+				if (onText && IsWebUrl(url))
+					m_source->OpenLink(url);
+
 				size_t linked = 0;
-				const bool onLink = clicked && LinkAt(point, linked);
+				const bool onLink = clicked && !onText && LinkAt(point, linked);
 
 				if (onLink)
 					m_source->Activate(linked);
 
-				if (clicked && !onLink)
+				if (clicked && !onLink && !onText)
 				{
 					const Row row = m_source->At(m_hovered);
 
@@ -523,10 +560,17 @@ namespace Loom
 				draw->AddRectFilled({ left, at.y }, { right, at.y + line }, selection);
 			};
 
-			draw->AddText(font, size, at, ColorOf(piece.style, plain), source + piece.begin, source + piece.end);
+			const bool textLink = piece.linkEnd > piece.linkBegin;
+			const ImU32 colour = textLink ? link_text : ColorOf(piece.style, plain);
 
-			if (link)
-				draw->AddLine({ at.x, at.y + size + link_line_drop }, { at.x + measure(words), at.y + size + link_line_drop }, plain);
+			draw->AddText(font, size, at, colour, source + piece.begin, source + piece.end);
+
+			if (link || textLink)
+			{
+				const std::string_view shown = words.substr(0, words.find_last_not_of(' ') + 1);
+
+				draw->AddLine({ at.x, at.y + size + link_line_drop }, { at.x + measure(shown), at.y + size + link_line_drop }, textLink ? link_text : plain);
+			};
 		};
 	};
 
@@ -709,8 +753,15 @@ namespace Loom
 		HandleMouse(origin);
 
 		size_t linked = 0;
+		std::string url;
+		const ImVec2 hover = { ImGui::GetMousePos().x - origin.x, ImGui::GetMousePos().y - origin.y };
 
-		if (ImGui::IsWindowHovered() && LinkAt({ ImGui::GetMousePos().x - origin.x, ImGui::GetMousePos().y - origin.y }, linked))
+		if (ImGui::IsWindowHovered() && TextLink(hover, url))
+		{
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+			ImGui::SetTooltip("%s", url.c_str());
+		}
+		else if (ImGui::IsWindowHovered() && LinkAt(hover, linked))
 			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
 		if (ImGui::IsWindowHovered())
