@@ -77,6 +77,9 @@
     <ClInclude Include="Files.h" />
     <ClInclude Include="Folders.h" />
     <ClInclude Include="Http.h" />
+    <ClInclude Include="Markdown.h" />
+    <ClInclude Include="External\md4c\entity.h" />
+    <ClInclude Include="External\md4c\md4c.h" />
     <ClInclude Include="ImageCache.h" />
     <ClInclude Include="Images.h" />
     <ClInclude Include="KeyedStore.h" />
@@ -119,6 +122,9 @@
     <ClCompile Include="KeyedStore.cpp" />
     <ClCompile Include="LayoutIni.cpp" />
     <ClCompile Include="LoomProcess.cpp" />
+    <ClCompile Include="Markdown.cpp" />
+    <ClCompile Include="External\md4c\entity.c" />
+    <ClCompile Include="External\md4c\md4c.c" />
     <ClCompile Include="Placement.cpp" />
     <ClCompile Include="TabWindows.cpp" />
     <ClCompile Include="Text.cpp" />
