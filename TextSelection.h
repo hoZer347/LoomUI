@@ -72,6 +72,7 @@ namespace Loom
 			std::string lead;
 
 			std::string text;
+			Markdown::Document document;
 			TextLayout::Layout layout;
 			float lineHeight = 0;
 			ImVec2 size{ };

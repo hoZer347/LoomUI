@@ -1046,4 +1046,31 @@ TEST_SUITE("Loom TranscriptView")
 	};
 
 	#pragma endregion
+
+	#pragma region Figures
+
+	TEST_CASE("a figure shows at its own size, shrunk only to fit the width and height")
+	{
+		constexpr int small_width = 100;
+		constexpr int small_height = 50;
+		constexpr int tall_height = 4000;
+		constexpr float roomy = 1000;
+		constexpr float narrow = 50;
+
+		ImageCache::Entry entry;
+		entry.width = small_width;
+		entry.height = small_height;
+
+		CHECK(TranscriptView::FigureSize(entry, roomy).x == small_width);
+		CHECK(TranscriptView::FigureSize(entry, roomy).y == small_height);
+		CHECK(TranscriptView::FigureSize(entry, narrow).x == narrow);
+		CHECK(TranscriptView::FigureSize(entry, narrow).y == narrow * small_height / small_width);
+
+		entry.height = tall_height;
+
+		CHECK(TranscriptView::FigureSize(entry, roomy).y < tall_height);
+		CHECK(TranscriptView::FigureSize(entry, roomy).x < small_width);
+	};
+
+	#pragma endregion
 };

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Markdown.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,66 +12,68 @@
 
 namespace Loom::TextLayout
 {
-	enum class Style : uint8_t
-	{
-		Plain,
-		Strong,
-		Code,
-		Fence,
-		Quote,
-		Bullet,
-		Added,
-		Removed,
-		Image,
-	};
-
-	// A stretch of the source text in one style. Offsets, so a paragraph holds
-	// no copy of it.
-	struct Run
-	{
-		uint32_t begin = 0;
-		uint32_t end = 0;
-		Style style = Style::Plain;
-		uint32_t linkBegin = 0;
-		uint32_t linkEnd = 0;
-
-		bool operator==(const Run&) const = default;
-	};
-
-	struct Paragraph
-	{
-		std::vector<Run> runs;
-		int indent = 0;
-		bool bullet = false;
-
-		bool operator==(const Paragraph&) const = default;
-	};
-
-	// A run's words placed on one line.
+	// Words of a run placed on one line.
 	struct Piece
 	{
 		uint32_t begin = 0;
 		uint32_t end = 0;
 		float x = 0;
 		float y = 0;
-		Style style = Style::Plain;
-		uint32_t linkBegin = 0;
-		uint32_t linkEnd = 0;
+		Markdown::Marks marks = Markdown::Mark::none;
+		Markdown::StringRef link = 0;
+		Markdown::StringRef shown = 0;
 
 		bool operator==(const Piece&) const = default;
 	};
 
-	// Where a paragraph starts in a layout.
-	struct ParagraphStart
+	// What a layout draws besides text.
+	enum class OrnamentKind : uint8_t
+	{
+		Bullet,
+		// An ordered item's marker, its text the item's number.
+		Number,
+		Box,
+		TickedBox,
+		QuoteBar,
+		CodeBack,
+		// A horizontal rule, or the line under a level 1 or 2 heading.
+		Rule,
+		TableHead,
+		// A line between table cells, or round the table.
+		TableLine,
+		// A figure, its text the document string holding its file.
+		Figure,
+	};
+
+	struct Ornament
+	{
+		OrnamentKind kind = OrnamentKind::Bullet;
+		float x = 0;
+		float y = 0;
+		float width = 0;
+		float height = 0;
+		// How deep in lists a bullet is, from 0.
+		uint8_t depth = 0;
+		// A Number's number, or a Figure's file as a document string.
+		uint32_t text = 0;
+
+		bool operator==(const Ornament&) const = default;
+	};
+
+	// Where a block starts in a layout.
+	struct BlockStart
 	{
 		uint32_t piece = 0;
+		uint32_t ornament = 0;
 		float y = 0;
 	};
 
+	// Pieces and ornaments in order of y.
 	struct Layout
 	{
 		std::vector<Piece> pieces;
-		std::vector<ParagraphStart> starts;
+		std::vector<Ornament> ornaments;
+		std::vector<BlockStart> starts;
 		float height = 0;
 	};
 
@@ -77,39 +81,21 @@ namespace Loom::TextLayout
 
 	using FigureHeight = std::function<float(std::string_view path, float width)>;
 
-	// Headings, lists, quotes, fences, **bold**, `code` and ![figures](absolute path).
-	// An unclosed marker stays as text, so a message reads the same while it streams in.
-	std::vector<Paragraph> ParseMarkdown(std::string_view text);
-
-	// Whether url is http or https, the only links a click opens.
-	bool IsWebUrl(std::string_view url);
-
-	// The destination of a link piece, empty when the piece is not a link.
-	std::string_view LinkOf(std::string_view text, const Piece& piece);
-
-	std::string FigureFile(std::string_view link);
-
-	std::vector<std::string> FigurePaths(std::string_view text);
-	bool IsFigure(const Paragraph& paragraph);
-
-	// One paragraph a line. With diff, lines starting + or - take their colours.
-	std::vector<Paragraph> ParseLines(std::string_view text, bool diff);
-
 	Layout LayOut(
 		std::string_view text,
-		const std::vector<Paragraph>& paragraphs,
+		const Markdown::Document& document,
 		float width,
 		float lineHeight,
 		float indentWidth,
 		const Measure& measure,
 		const FigureHeight& figureHeight = { });
 
-	// Lays paragraphs out again from the one at index from, keeping what is
-	// before it, so text growing at its end costs only its last paragraph.
+	// Lays blocks out again from the one at index from, keeping what is
+	// before it, so text growing at its end costs only its last block.
 	void Extend(
 		Layout& layout,
 		std::string_view text,
-		const std::vector<Paragraph>& paragraphs,
+		const Markdown::Document& document,
 		size_t from,
 		float width,
 		float lineHeight,
@@ -120,6 +106,7 @@ namespace Loom::TextLayout
 	// The byte in text nearest a point in the layout.
 	size_t OffsetAt(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		float x,
 		float y,
@@ -129,6 +116,7 @@ namespace Loom::TextLayout
 	// Whether a point in the layout is on its text.
 	bool OnText(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		float x,
 		float y,
@@ -138,6 +126,7 @@ namespace Loom::TextLayout
 	// Whether a point in the layout is on a link: the piece under it, or nullptr.
 	const Piece* LinkAt(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		float x,
 		float y,

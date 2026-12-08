@@ -80,7 +80,8 @@ namespace Loom
 		cached.lead = lead;
 		cached.lineHeight = ImGui::GetTextLineHeight();
 		cached.text = lead.empty() ? std::string(text) : std::string(lead) + std::string(lead_gap) + std::string(text);
-		cached.layout = TextLayout::LayOut(cached.text, TextLayout::ParseLines(cached.text, false), width, cached.lineHeight, 0, measure);
+		cached.document = Markdown::Lines(cached.text, false);
+		cached.layout = TextLayout::LayOut(cached.text, cached.document, width, cached.lineHeight, 0, measure);
 
 		float extent = 0;
 
@@ -98,7 +99,7 @@ namespace Loom
 		ImVec2 origin,
 		ImVec2 point) const
 	{
-		return TextLayout::OffsetAt(cached.layout, cached.text, point.x - origin.x, point.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize));
+		return TextLayout::OffsetAt(cached.layout, cached.document, cached.text, point.x - origin.x, point.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize));
 	};
 
 	std::pair<size_t, size_t> TextSelection::SelectedIn(

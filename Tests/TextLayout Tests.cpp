@@ -8,6 +8,7 @@
 #include <vector>
 
 using namespace Loom::TextLayout;
+using namespace Loom::Markdown;
 
 #pragma region Helpers
 
@@ -16,6 +17,9 @@ namespace
 	constexpr float letter = 10;
 	constexpr float line = 20;
 	constexpr float indent = 15;
+	constexpr float wide = 1000;
+	constexpr float narrow = letter * 8;
+	constexpr float gap = line / 2;
 	constexpr size_t row_bytes = 5;
 
 	// Every code point the same width, so positions read as character counts.
@@ -34,251 +38,612 @@ namespace
 		return [bytes](std::string_view text) { return std::min(bytes, text.size()); };
 	};
 
-	std::string Slice(std::string_view text, const Run& run)
+	// Text parsed and laid out, kept together since each refers to the one before.
+	struct Laid final
 	{
-		return std::string(text.substr(run.begin, run.end - run.begin));
+		std::string text;
+		Document document;
+		Layout layout;
 	};
 
-	std::string Slice(std::string_view text, const Piece& piece)
+	Laid Lay(
+		std::string_view text,
+		float width,
+		const FigureHeight& figureHeight = { })
 	{
-		return std::string(text.substr(piece.begin, piece.end - piece.begin));
+		Laid laid{ std::string(text), Parse(text) };
+
+		laid.layout = LayOut(laid.text, laid.document, width, line, indent, Width, figureHeight);
+
+		return laid;
+	};
+
+	std::string Slice(
+		const Laid& laid,
+		const Piece& piece)
+	{
+		return std::string(Shown(laid.document, laid.text, { piece.begin, piece.end, piece.marks, piece.link, piece.shown }));
+	};
+
+	std::vector<std::string> Slices(const Laid& laid)
+	{
+		std::vector<std::string> slices;
+
+		for (const Piece& piece : laid.layout.pieces)
+			slices.push_back(Slice(laid, piece));
+
+		return slices;
+	};
+
+	const Piece& PieceOf(
+		const Laid& laid,
+		std::string_view shown)
+	{
+		const auto found = std::ranges::find_if(laid.layout.pieces, [&laid, shown](const Piece& piece) { return Slice(laid, piece) == shown; });
+
+		REQUIRE(found != laid.layout.pieces.end());
+
+		return *found;
+	};
+
+	std::vector<Ornament> OrnamentsOf(
+		const Laid& laid,
+		OrnamentKind kind)
+	{
+		std::vector<Ornament> found;
+
+		std::ranges::copy_if(laid.layout.ornaments, std::back_inserter(found), [kind](const Ornament& ornament) { return ornament.kind == kind; });
+
+		return found;
+	};
+
+	std::string LinkOf(
+		const Laid& laid,
+		const Piece& piece)
+	{
+		return std::string(StringOf(laid.document, piece.link));
+	};
+
+	size_t OffsetIn(
+		const Laid& laid,
+		float x,
+		float y)
+	{
+		return OffsetAt(laid.layout, laid.document, laid.text, x, y, line, Width);
+	};
+
+	bool OnTextIn(
+		const Laid& laid,
+		float x,
+		float y)
+	{
+		return OnText(laid.layout, laid.document, laid.text, x, y, line, Width);
+	};
+
+	const Piece* LinkIn(
+		const Laid& laid,
+		float x,
+		float y)
+	{
+		return LinkAt(laid.layout, laid.document, laid.text, x, y, line, Width);
 	};
 };
 
 #pragma endregion
 
-TEST_SUITE("ParseMarkdown")
-{
-	TEST_CASE("bold and code become their own runs without their markers")
-	{
-		const std::string text = "a **b** `c` d";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 1);
-		REQUIRE(paragraphs[0].runs.size() == 5);
-		CHECK(Slice(text, paragraphs[0].runs[1]) == "b");
-		CHECK(paragraphs[0].runs[1].style == Style::Strong);
-		CHECK(Slice(text, paragraphs[0].runs[3]) == "c");
-		CHECK(paragraphs[0].runs[3].style == Style::Code);
-	};
-
-	TEST_CASE("emphasis loses its markers")
-	{
-		const std::string text = "a *b* c";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs[0].runs.size() == 3);
-		CHECK(Slice(text, paragraphs[0].runs[1]) == "b");
-		CHECK(paragraphs[0].runs[1].style == Style::Plain);
-	};
-
-	TEST_CASE("a spaced asterisk is multiplication")
-	{
-		const std::string text = "2 * 3 * 4 *5 * 6";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs[0].runs.size() == 1);
-		CHECK(Slice(text, paragraphs[0].runs[0]) == text);
-	};
-
-	TEST_CASE("an unclosed marker stays as text")
-	{
-		const std::string text = "a **b and `c";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 1);
-		REQUIRE(paragraphs[0].runs.size() == 1);
-		CHECK(Slice(text, paragraphs[0].runs[0]) == text);
-	};
-
-	TEST_CASE("a marker does not close on the next line")
-	{
-		const std::string text = "a **b\nc** d";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 2);
-		CHECK(paragraphs[0].runs.size() == 1);
-		CHECK(paragraphs[0].runs[0].style == Style::Plain);
-	};
-
-	TEST_CASE("a heading is strong without its hashes")
-	{
-		const std::string text = "## Title";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs[0].runs.size() == 1);
-		CHECK(Slice(text, paragraphs[0].runs[0]) == "Title");
-		CHECK(paragraphs[0].runs[0].style == Style::Strong);
-	};
-
-	TEST_CASE("bullets nest by their indent")
-	{
-		const std::string text = "- one\n  - two";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 2);
-		CHECK(paragraphs[0].bullet);
-		CHECK(paragraphs[0].indent == 0);
-		CHECK(paragraphs[1].bullet);
-		CHECK(paragraphs[1].indent == 1);
-		CHECK(Slice(text, paragraphs[1].runs[0]) == "two");
-	};
-
-	TEST_CASE("a fence keeps its lines as they are, markers included")
-	{
-		const std::string text = "```cpp\n**a**\n\nb\n```\nc";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 4);
-		CHECK(Slice(text, paragraphs[0].runs[0]) == "**a**");
-		CHECK(paragraphs[0].runs[0].style == Style::Fence);
-		CHECK(paragraphs[1].runs[0].style == Style::Fence);
-		CHECK(paragraphs[3].runs[0].style == Style::Plain);
-	};
-
-	TEST_CASE("blank lines collapse and do not trail")
-	{
-		const std::vector<Paragraph> paragraphs = ParseMarkdown("a\n\n\n\nb\n\n");
-
-		REQUIRE(paragraphs.size() == 3);
-		CHECK(paragraphs[1].runs.empty());
-	};
-
-	TEST_CASE("crlf line ends are not part of the text")
-	{
-		const std::string text = "a\r\nb";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 2);
-		CHECK(Slice(text, paragraphs[0].runs[0]) == "a");
-	};
-};
-
-TEST_SUITE("ParseLines")
-{
-	TEST_CASE("a diff colours its lines")
-	{
-		const std::vector<Paragraph> paragraphs = ParseLines("-a\n+b\nc", true);
-
-		REQUIRE(paragraphs.size() == 3);
-		CHECK(paragraphs[0].runs[0].style == Style::Removed);
-		CHECK(paragraphs[1].runs[0].style == Style::Added);
-		CHECK(paragraphs[2].runs[0].style == Style::Plain);
-	};
-
-	TEST_CASE("outside a diff a dash is text")
-	{
-		CHECK(ParseLines("-a", false)[0].runs[0].style == Style::Plain);
-	};
-};
-
 TEST_SUITE("LayOut")
 {
-	TEST_CASE("extending from the first change matches a fresh layout")
+	#pragma region Text
+
+	TEST_CASE("words of one look on one line make one piece")
 	{
-		const std::string before = "First paragraph here\n\nSecond **bold** words\n- item";
-		const std::string after = before + " grown onto the end\n\nThird one";
-
-		const std::vector<Paragraph> old = ParseMarkdown(before);
-		const std::vector<Paragraph> grown = ParseMarkdown(after);
-
-		Layout extended = LayOut(before, old, 12 * letter, line, indent, Width);
-
-		const size_t same = (size_t)(std::ranges::mismatch(grown, old).in1 - grown.begin());
-
-		CHECK(same > 0);
-		CHECK(same < grown.size());
-
-		Extend(extended, after, grown, same, 12 * letter, line, indent, Width);
-
-		const Layout fresh = LayOut(after, grown, 12 * letter, line, indent, Width);
-
-		CHECK(extended.pieces == fresh.pieces);
-		CHECK(extended.height == fresh.height);
-		CHECK(extended.starts.size() == fresh.starts.size());
-	};
-
-	TEST_CASE("extending from zero starts over")
-	{
-		const std::string text = "Words to wrap across lines";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		Layout layout = LayOut(text, paragraphs, 100 * letter, line, indent, Width);
-
-		Extend(layout, text, paragraphs, 0, 8 * letter, line, indent, Width);
-
-		CHECK(layout.pieces == LayOut(text, paragraphs, 8 * letter, line, indent, Width).pieces);
+		CHECK(Slices(Lay("one two three", wide)) == std::vector<std::string>{ "one two three" });
 	};
 
 	TEST_CASE("words wrap at the width")
 	{
-		const std::string text = "aaa bbb ccc";
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
+		const Laid laid = Lay("aaa bbb ccc", narrow);
 
-		REQUIRE(layout.pieces.size() == 2);
-		CHECK(Slice(text, layout.pieces[0]) == "aaa bbb ");
-		CHECK(Slice(text, layout.pieces[1]) == "ccc");
-		CHECK(layout.pieces[1].x == 0);
-		CHECK(layout.pieces[1].y == line);
-		CHECK(layout.height == line * 2);
+		CHECK(Slices(laid) == std::vector<std::string>{ "aaa bbb ", "ccc" });
+		CHECK(laid.layout.pieces[1].x == 0);
+		CHECK(laid.layout.pieces[1].y == line);
+		CHECK(laid.layout.height == line * 2);
 	};
 
-	TEST_CASE("a word wider than the line breaks")
+	TEST_CASE("a word wider than the line breaks, keeping code points whole")
 	{
-		const std::string text = "abcdefghij";
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 4, line, indent, Width);
-
-		REQUIRE(layout.pieces.size() == 3);
-		CHECK(Slice(text, layout.pieces[0]) == "abcd");
-		CHECK(Slice(text, layout.pieces[2]) == "ij");
-	};
-
-	TEST_CASE("a break keeps code points whole")
-	{
-		const std::string text = "\xC3\xA9\xC3\xA9\xC3\xA9";
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 2, line, indent, Width);
-
-		REQUIRE(layout.pieces.size() == 2);
-		CHECK(Slice(text, layout.pieces[0]).size() == 4);
+		CHECK(Slices(Lay("abcdefghij", letter * 4)) == std::vector<std::string>{ "abcd", "efgh", "ij" });
+		CHECK(Slices(Lay("\xC3\xA9\xC3\xA9\xC3\xA9", letter * 2)) == std::vector<std::string>{ "\xC3\xA9\xC3\xA9", "\xC3\xA9" });
 	};
 
 	TEST_CASE("a width narrower than one letter still ends")
 	{
-		const std::string text = "ab";
-		const Layout layout = LayOut(text, ParseMarkdown(text), 1, line, indent, Width);
-
-		CHECK(layout.pieces.size() == 2);
-	};
-
-	TEST_CASE("a bullet's text hangs past its dot")
-	{
-		const std::string text = "- aaa bbb";
-		const Layout layout = LayOut(text, ParseMarkdown(text), indent + letter * 4, line, indent, Width);
-
-		REQUIRE(layout.pieces.size() == 3);
-		CHECK(layout.pieces[0].style == Style::Bullet);
-		CHECK(layout.pieces[1].x == indent);
-		CHECK(layout.pieces[2].x == indent);
-		CHECK(layout.pieces[2].y == line);
-	};
-
-	TEST_CASE("styled runs on a line advance past each other")
-	{
-		const std::string text = "ab **cd** ef";
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 100, line, indent, Width);
-
-		REQUIRE(layout.pieces.size() == 3);
-		CHECK(layout.pieces[1].x == letter * 3);
-		CHECK(layout.pieces[2].x == letter * 5);
+		CHECK(Lay("ab", 1).layout.pieces.size() == 2);
 	};
 
 	TEST_CASE("empty text lays out as nothing")
 	{
-		const Layout layout = LayOut("", ParseMarkdown(""), letter, line, indent, Width);
+		const Laid laid = Lay("", letter);
 
-		CHECK(layout.pieces.empty());
-		CHECK(layout.height == 0);
+		CHECK(laid.layout.pieces.empty());
+		CHECK(laid.layout.ornaments.empty());
+		CHECK(laid.layout.height == 0);
 	};
+
+	TEST_CASE("marked runs on a line advance past each other, measured without their markers")
+	{
+		const Laid laid = Lay("ab **cd** ef", wide);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "ab ", "cd", " ef" });
+		CHECK(laid.layout.pieces[1].x == letter * 3);
+		CHECK(laid.layout.pieces[1].marks == Mark::strong);
+		CHECK(laid.layout.pieces[2].x == letter * 5);
+	};
+
+	TEST_CASE("text shown in place of its source is measured as shown")
+	{
+		const Laid laid = Lay("a &amp; b", wide);
+
+		CHECK(PieceOf(laid, "&").shown != 0);
+		CHECK(PieceOf(laid, " b").x == letter * 3);
+	};
+
+	TEST_CASE("a line break starts a new line")
+	{
+		const Laid laid = Lay("a\nb", wide);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "a", "b" });
+		CHECK(laid.layout.pieces[1].x == 0);
+		CHECK(laid.layout.pieces[1].y == line);
+	};
+
+	TEST_CASE("each block records where it starts, before its gap, and a gap is half a line")
+	{
+		const Laid laid = Lay("one\n\ntwo", wide);
+
+		REQUIRE(laid.layout.starts.size() == 2);
+		CHECK(laid.layout.starts[0].piece == 0);
+		CHECK(laid.layout.starts[0].y == 0);
+		CHECK(laid.layout.starts[1].piece == 1);
+		CHECK(laid.layout.starts[1].y == line);
+		REQUIRE(laid.layout.pieces.size() == 2);
+		CHECK(laid.layout.pieces[1].y == line + gap);
+		CHECK(laid.layout.height == line * 2 + gap);
+	};
+
+	#pragma endregion
+
+	#pragma region Blocks
+
+	TEST_CASE("a level one or two heading has a rule under it and a level three does not")
+	{
+		const Laid ruled = Lay("# T\n\nb", wide);
+		const Laid plain = Lay("### T\n\nb", wide);
+		const std::vector<Ornament> rules = OrnamentsOf(ruled, OrnamentKind::Rule);
+
+		REQUIRE(rules.size() == 1);
+		CHECK(rules[0].y >= line);
+		CHECK(rules[0].y + rules[0].height <= PieceOf(ruled, "b").y);
+		CHECK(rules[0].width == wide);
+		CHECK(OrnamentsOf(plain, OrnamentKind::Rule).empty());
+		CHECK(PieceOf(ruled, "T").marks == Mark::heading);
+	};
+
+	TEST_CASE("a rule takes a line across the width")
+	{
+		const Laid laid = Lay("a\n\n---\n\nb", wide);
+		const std::vector<Ornament> rules = OrnamentsOf(laid, OrnamentKind::Rule);
+
+		REQUIRE(rules.size() == 1);
+		CHECK(rules[0].x == 0);
+		CHECK(rules[0].width == wide);
+		CHECK(rules[0].height == line);
+		CHECK(PieceOf(laid, "b").y >= rules[0].y + line);
+	};
+
+	TEST_CASE("code keeps its spaces, takes a line for an empty one, and sits on one back")
+	{
+		const Laid laid = Lay("```\n  a\n\nb\n```", wide);
+		const std::vector<Ornament> backs = OrnamentsOf(laid, OrnamentKind::CodeBack);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "  a", "b" });
+		CHECK(laid.layout.pieces[0].x == 0);
+		CHECK(laid.layout.pieces[1].y == line * 2);
+		CHECK(laid.layout.pieces[0].marks == Mark::fence);
+		REQUIRE(backs.size() == 1);
+		CHECK(backs[0].x == 0);
+		CHECK(backs[0].y <= 0);
+		CHECK(backs[0].width == wide);
+		CHECK(backs[0].y + backs[0].height >= line * 3);
+	};
+
+	TEST_CASE("a code line wider than the width wraps by letter")
+	{
+		CHECK(Slices(Lay("```\nab cdefghij\n```", letter * 4)) == std::vector<std::string>{ "ab c", "defg", "hij" });
+	};
+
+	TEST_CASE("an unclosed fence still lays out as code")
+	{
+		const Laid laid = Lay("```\nx", wide);
+
+		CHECK(OrnamentsOf(laid, OrnamentKind::CodeBack).size() == 1);
+		CHECK(Slices(laid) == std::vector<std::string>{ "x" });
+	};
+
+	TEST_CASE("pieces and ornaments stay in order of y, inside the width")
+	{
+		const Laid laid = Lay(
+			"# Title\n\nSome **bold** text that wraps across lines.\n\n- one\n  - two\n1. three\n- [x] done\n\n> quoted\n>\n> more\n\n"
+			"| a | b |\n|:-|-:|\n| 1 | 2 |\n\n---\n\n```\ncode\n```\n\nend", letter * 30);
+
+		CHECK(std::ranges::is_sorted(laid.layout.pieces, { }, &Piece::y));
+		CHECK(std::ranges::is_sorted(laid.layout.ornaments, { }, &Ornament::y));
+
+		for (const Piece& piece : laid.layout.pieces)
+		{
+			CAPTURE(Slice(laid, piece));
+			CHECK(piece.x + Width(Slice(laid, piece)) <= letter * 30);
+			CHECK(piece.y + line <= laid.layout.height);
+		};
+	};
+
+	#pragma endregion
+
+	#pragma region Containers
+
+	TEST_CASE("a bullet's text hangs past its dot")
+	{
+		const Laid laid = Lay("- aaa bbb", indent + letter * 4);
+		const std::vector<Ornament> bullets = OrnamentsOf(laid, OrnamentKind::Bullet);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "aaa ", "bbb" });
+		CHECK(laid.layout.pieces[0].x == indent);
+		CHECK(laid.layout.pieces[1].x == indent);
+		CHECK(laid.layout.pieces[1].y == line);
+		REQUIRE(bullets.size() == 1);
+		CHECK(bullets[0].x == 0);
+		CHECK(bullets[0].y == 0);
+		CHECK(bullets[0].depth == 0);
+	};
+
+	TEST_CASE("a nested bullet sits a step in and a level deeper")
+	{
+		const Laid laid = Lay("- a\n  - b", wide);
+		const std::vector<Ornament> bullets = OrnamentsOf(laid, OrnamentKind::Bullet);
+
+		REQUIRE(bullets.size() == 2);
+		CHECK(bullets[1].x == indent);
+		CHECK(bullets[1].depth == 1);
+		CHECK(PieceOf(laid, "b").x == indent * 2);
+		CHECK(PieceOf(laid, "b").y == line);
+	};
+
+	TEST_CASE("an item's later paragraph has no marker of its own")
+	{
+		const Laid laid = Lay("- a\n\n  more", wide);
+
+		CHECK(OrnamentsOf(laid, OrnamentKind::Bullet).size() == 1);
+		CHECK(PieceOf(laid, "more").x == indent);
+	};
+
+	TEST_CASE("numbers carry their item's number, with the text clear of the widest")
+	{
+		const Laid laid = Lay("9. a\n10. b", wide);
+		const std::vector<Ornament> numbers = OrnamentsOf(laid, OrnamentKind::Number);
+
+		REQUIRE(numbers.size() == 2);
+		CHECK(numbers[0].text == 9);
+		CHECK(numbers[1].text == 10);
+		CHECK(PieceOf(laid, "a").x == PieceOf(laid, "b").x);
+		CHECK(PieceOf(laid, "b").x >= Width("10."));
+		CHECK(numbers[1].x + numbers[1].width <= PieceOf(laid, "b").x);
+	};
+
+	TEST_CASE("a task shows an empty or a ticked box")
+	{
+		const Laid laid = Lay("- [ ] a\n- [x] b", wide);
+		const std::vector<Ornament> boxes = OrnamentsOf(laid, OrnamentKind::Box);
+		const std::vector<Ornament> ticked = OrnamentsOf(laid, OrnamentKind::TickedBox);
+
+		REQUIRE(boxes.size() == 1);
+		REQUIRE(ticked.size() == 1);
+		CHECK(boxes[0].y == 0);
+		CHECK(ticked[0].y == line);
+		CHECK(OrnamentsOf(laid, OrnamentKind::Bullet).empty());
+		CHECK(PieceOf(laid, "a").x == indent);
+	};
+
+	TEST_CASE("a quote's text is indented and its bar runs unbroken past its blocks")
+	{
+		const Laid laid = Lay("> a\n>\n> b\n\nc", wide);
+		const std::vector<Ornament> bars = OrnamentsOf(laid, OrnamentKind::QuoteBar);
+
+		CHECK(PieceOf(laid, "a").x == indent);
+		CHECK(PieceOf(laid, "b").x == indent);
+		CHECK(PieceOf(laid, "c").x == 0);
+		REQUIRE(!bars.empty());
+
+		float reached = bars[0].y;
+
+		for (const Ornament& bar : bars)
+		{
+			CHECK(bar.x == 0);
+			CHECK(bar.y <= reached);
+			reached = std::max(reached, bar.y + bar.height);
+		};
+
+		CHECK(reached >= PieceOf(laid, "b").y + line);
+		CHECK(reached <= PieceOf(laid, "c").y);
+	};
+
+	TEST_CASE("separate quotes have separate bars, also in separate items")
+	{
+		for (const std::string_view text : { "> a\n\n> b", "- > a\n- > b" })
+		{
+			CAPTURE(text);
+			const Laid laid = Lay(text, wide);
+
+			for (const Ornament& bar : OrnamentsOf(laid, OrnamentKind::QuoteBar))
+				CHECK((bar.y + bar.height <= PieceOf(laid, "b").y || bar.y >= PieceOf(laid, "b").y));
+		};
+	};
+
+	TEST_CASE("a nested quote has a bar for each level")
+	{
+		const Laid laid = Lay("> > a", wide);
+		const std::vector<Ornament> bars = OrnamentsOf(laid, OrnamentKind::QuoteBar);
+
+		REQUIRE(bars.size() == 2);
+		CHECK(bars[0].x != bars[1].x);
+		CHECK(PieceOf(laid, "a").x == indent * 2);
+	};
+
+	#pragma endregion
+
+	#pragma region Tables
+
+	TEST_CASE("a table lines up its columns, aligns its cells and rules its head")
+	{
+		const Laid laid = Lay("| a | bb |\n|---|--:|\n| ccc | d |", wide);
+
+		const Piece& a = PieceOf(laid, "a");
+		const Piece& bb = PieceOf(laid, "bb");
+		const Piece& ccc = PieceOf(laid, "ccc");
+		const Piece& d = PieceOf(laid, "d");
+
+		CHECK(a.x == ccc.x);
+		CHECK(a.x > 0);
+		CHECK(a.y == bb.y);
+		CHECK(ccc.y > a.y);
+		CHECK(ccc.y == d.y);
+		CHECK(bb.x > ccc.x + Width("ccc"));
+		CHECK(bb.x + Width("bb") == d.x + Width("d"));
+		CHECK(OrnamentsOf(laid, OrnamentKind::TableHead).size() == 1);
+		CHECK(OrnamentsOf(laid, OrnamentKind::TableLine).size() >= 6);
+	};
+
+	TEST_CASE("a centred column centres each cell's text")
+	{
+		const Laid laid = Lay("| aaaaa |\n|:-:|\n| b |", wide);
+
+		CHECK(PieceOf(laid, "b").x + Width("b") / 2 == doctest::Approx(PieceOf(laid, "aaaaa").x + Width("aaaaa") / 2));
+	};
+
+	TEST_CASE("a table wider than the width wraps its cells to fit")
+	{
+		const Laid laid = Lay("| aaaa bbbb cccc dddd | eeee ffff gggg |\n|---|---|\n| x | y |", letter * 20);
+
+		for (const Piece& piece : laid.layout.pieces)
+		{
+			CAPTURE(Slice(laid, piece));
+			CHECK(piece.x + Width(Slice(laid, piece)) <= letter * 20);
+		};
+
+		CHECK(PieceOf(laid, "x").y >= line * 2);
+	};
+
+	TEST_CASE("a row is as tall as its tallest cell")
+	{
+		const Laid laid = Lay("| a b c | d |\n|---|---|\n| e | f |", letter * 8);
+
+		CHECK(PieceOf(laid, "e").y > PieceOf(laid, "d").y + line);
+	};
+
+	#pragma endregion
+
+	#pragma region Figures
+
+	TEST_CASE("a figure takes the height it asks for, and offsets pass over it")
+	{
+		constexpr float figure = 100;
+
+		const FigureHeight height = [](std::string_view, float) { return figure; };
+		const Laid laid = Lay("one\n\n![a](C:/b.png)\n\ntwo", wide, height);
+		const std::vector<Ornament> figures = OrnamentsOf(laid, OrnamentKind::Figure);
+
+		REQUIRE(figures.size() == 1);
+		CHECK(StringOf(laid.document, figures[0].text) == "C:/b.png");
+		CHECK(figures[0].height == figure);
+
+		const float below = PieceOf(laid, "two").y;
+
+		CHECK(below >= figures[0].y + figure);
+		CHECK(laid.layout.height >= below + line);
+		CHECK(OffsetIn(laid, 0, below) == laid.text.find("two"));
+		CHECK(Slices(laid) == std::vector<std::string>{ "one", "two" });
+	};
+
+	TEST_CASE("a figure with no height given takes a line")
+	{
+		const Laid laid = Lay("![a](C:/b.png)\ntwo", wide);
+
+		CHECK(PieceOf(laid, "two").y == line);
+		CHECK(laid.layout.height == line * 2);
+	};
+
+	TEST_CASE("a figure's height is asked with its path and the width it has")
+	{
+		constexpr float figure = 100;
+
+		std::string askedPath;
+		float askedWidth = 0;
+
+		const FigureHeight height = [&askedPath, &askedWidth](
+			std::string_view path,
+			float width)
+		{
+			askedPath = path;
+			askedWidth = width;
+
+			return figure;
+		};
+
+		const Laid laid = Lay("- ![a](C:/b.png)", wide, height);
+		const std::vector<Ornament> figures = OrnamentsOf(laid, OrnamentKind::Figure);
+
+		CHECK(askedPath == "C:/b.png");
+		CHECK(askedWidth == wide - indent);
+		REQUIRE(figures.size() == 1);
+		CHECK(figures[0].x == indent);
+		CHECK(laid.layout.height == figure);
+	};
+
+	#pragma endregion
+
+	#pragma region Links
+
+	TEST_CASE("a label wrapped across lines links on every line")
+	{
+		const Laid laid = Lay("see [one two three four](https://a.com) end", narrow);
+
+		std::vector<float> linkedLines;
+
+		for (const Piece& piece : laid.layout.pieces)
+			if (piece.link != 0)
+			{
+				CHECK(LinkOf(laid, piece) == "https://a.com");
+
+				if (std::ranges::find(linkedLines, piece.y) == linkedLines.end())
+					linkedLines.push_back(piece.y);
+			};
+
+		REQUIRE(linkedLines.size() >= 2);
+
+		const Piece* const second = LinkIn(laid, letter / 2, linkedLines[1] + line / 2);
+
+		REQUIRE(second != nullptr);
+		CHECK(LinkOf(laid, *second) == "https://a.com");
+	};
+
+	TEST_CASE("a bare URL longer than a line breaks and links on every piece")
+	{
+		const std::string url = "https://example.com/a/very/long/path";
+		const Laid laid = Lay(url, narrow);
+
+		REQUIRE(laid.layout.pieces.size() > 2);
+
+		for (const Piece& piece : laid.layout.pieces)
+			CHECK(LinkOf(laid, piece) == url);
+	};
+
+	TEST_CASE("a link and the text beside it are separate pieces")
+	{
+		const Laid laid = Lay("x [a](https://a.com)[b](https://b.com) y", wide);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "x ", "a", "b", " y" });
+		CHECK(LinkOf(laid, laid.layout.pieces[0]).empty());
+		CHECK(LinkOf(laid, laid.layout.pieces[1]) == "https://a.com");
+		CHECK(LinkOf(laid, laid.layout.pieces[2]) == "https://b.com");
+	};
+
+	TEST_CASE("a point on plain text or off the text is on no link")
+	{
+		const Laid laid = Lay("x [a](https://a.com)", wide);
+
+		CHECK(LinkIn(laid, letter / 2, line / 2) == nullptr);
+		CHECK(LinkIn(laid, letter * 2.5f, line / 2) != nullptr);
+		CHECK(LinkIn(laid, letter * 4, line / 2) == nullptr);
+		CHECK(LinkIn(laid, letter * 2.5f, line * 1.5f) == nullptr);
+	};
+
+	#pragma endregion
+
+	#pragma region Extend
+
+	TEST_CASE("extending from the first changed block matches a fresh layout")
+	{
+		const std::string before = "First paragraph here\n\nSecond **bold** words\n\n- item\n\n> quote";
+		const std::string after = before + " grown onto the end\n\n| a |\n|---|\n| b |\n\nThird one";
+
+		Laid extended = Lay(before, letter * 12);
+
+		const Document grown = Parse(after);
+		const size_t same = (size_t)(std::ranges::mismatch(grown.blocks, extended.document.blocks).in1 - grown.blocks.begin());
+
+		CHECK(same > 0);
+		CHECK(same < grown.blocks.size());
+
+		Extend(extended.layout, after, grown, same, letter * 12, line, indent, Width);
+
+		const Laid fresh = Lay(after, letter * 12);
+
+		CHECK(extended.layout.pieces == fresh.layout.pieces);
+		CHECK(extended.layout.ornaments == fresh.layout.ornaments);
+		CHECK(extended.layout.height == fresh.layout.height);
+		CHECK(extended.layout.starts.size() == fresh.layout.starts.size());
+	};
+
+	TEST_CASE("extending through a reply as it streams matches a fresh layout at every step")
+	{
+		const std::string text = "# T\n\nwords **bold** and [a](https://a.com)\n\n- one\n  - two\n\n> q\n\n```\nx\n```\n\n| a |\n|-|\n| b |";
+
+		Laid streamed = Lay("", letter * 12);
+
+		for (size_t length = 1; length <= text.size(); ++length)
+		{
+			const std::string_view prefix = std::string_view(text).substr(0, length);
+			const Document next = Parse(prefix);
+			const size_t same = (size_t)(std::ranges::mismatch(next.blocks, streamed.document.blocks).in1 - next.blocks.begin());
+
+			Extend(streamed.layout, prefix, next, next.strings == streamed.document.strings ? same : 0, letter * 12, line, indent, Width);
+			streamed.document = next;
+
+			const Laid fresh = Lay(prefix, letter * 12);
+
+			CAPTURE(prefix);
+			CHECK(streamed.layout.pieces == fresh.layout.pieces);
+			CHECK(streamed.layout.ornaments == fresh.layout.ornaments);
+			CHECK(streamed.layout.height == fresh.layout.height);
+		};
+	};
+
+	TEST_CASE("extending from zero starts over")
+	{
+		Laid laid = Lay("Words to wrap across lines", wide);
+
+		Extend(laid.layout, laid.text, laid.document, 0, narrow, line, indent, Width);
+
+		CHECK(laid.layout.pieces == Lay(laid.text, narrow).layout.pieces);
+	};
+
+	TEST_CASE("extending from the last block or past the end leaves the layout as it was")
+	{
+		const Laid laid = Lay("one\n\n- two three", wide);
+
+		for (const size_t from : { laid.document.blocks.size() - 1, laid.document.blocks.size() })
+		{
+			Layout extended = laid.layout;
+
+			Extend(extended, laid.text, laid.document, from, wide, line, indent, Width);
+
+			CHECK(extended.pieces == laid.layout.pieces);
+			CHECK(extended.ornaments == laid.layout.ornaments);
+			CHECK(extended.starts.size() == laid.layout.starts.size());
+			CHECK(extended.height == laid.layout.height);
+		};
+	};
+
+	#pragma endregion
 };
 
 TEST_SUITE("OffsetAt")
@@ -287,31 +652,44 @@ TEST_SUITE("OffsetAt")
 
 	TEST_CASE("a point lands on the nearest letter of its line")
 	{
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
+		const Laid laid = Lay(text, narrow);
 
-		CHECK(OffsetAt(layout, text, letter * 1.2f, line / 2, line, Width) == 1);
-		CHECK(OffsetAt(layout, text, letter * 1.8f, line / 2, line, Width) == 2);
-		CHECK(OffsetAt(layout, text, letter * 1.2f, line * 1.5f, line, Width) == 9);
+		CHECK(OffsetIn(laid, letter * 1.2f, line / 2) == 1);
+		CHECK(OffsetIn(laid, letter * 1.8f, line / 2) == 2);
+		CHECK(OffsetIn(laid, letter * 1.2f, line * 1.5f) == 9);
 	};
 
 	TEST_CASE("past a line's end lands on its end")
 	{
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
-
-		CHECK(OffsetAt(layout, text, letter * 50, line * 1.5f, line, Width) == text.size());
+		CHECK(OffsetIn(Lay(text, narrow), letter * 50, line * 1.5f) == text.size());
 	};
 
 	TEST_CASE("above and below land on the ends")
 	{
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
+		const Laid laid = Lay(text, narrow);
 
-		CHECK(OffsetAt(layout, text, 0, -line, line, Width) == 0);
-		CHECK(OffsetAt(layout, text, 0, line * 9, line, Width) == 8);
+		CHECK(OffsetIn(laid, 0, -line) == 0);
+		CHECK(OffsetIn(laid, 0, line * 9) == 8);
+	};
+
+	TEST_CASE("a point on text shown in place of its source lands before or after the source")
+	{
+		const Laid laid = Lay("a &amp; b", wide);
+
+		CHECK(OffsetIn(laid, letter * 2.2f, line / 2) == 2);
+		CHECK(OffsetIn(laid, letter * 2.8f, line / 2) == 7);
+	};
+
+	TEST_CASE("a point after marked text counts its hidden markers")
+	{
+		const Laid laid = Lay("a **b** c", wide);
+
+		CHECK(OffsetIn(laid, letter * 3, line / 2) == laid.text.find(" c"));
 	};
 
 	TEST_CASE("nothing laid out is offset zero")
 	{
-		CHECK(OffsetAt(Layout{ }, "", 0, 0, line, Width) == 0);
+		CHECK(OffsetAt(Layout{ }, Document{ }, "", 0, 0, line, Width) == 0);
 	};
 };
 
@@ -328,104 +706,49 @@ TEST_SUITE("OnText")
 
 	TEST_CASE("a point on a word is on text")
 	{
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
+		const Laid laid = Lay(text, narrow);
 
-		CHECK(OnText(layout, text, letter * 1.5f, first_line, line, Width));
-		CHECK(OnText(layout, text, letter * 1.5f, second_line, line, Width));
+		CHECK(OnTextIn(laid, letter * 1.5f, first_line));
+		CHECK(OnTextIn(laid, letter * 1.5f, second_line));
 	};
 
 	TEST_CASE("a point past the end of a short line is not on text")
 	{
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
+		const Laid laid = Lay(text, narrow);
 
-		CHECK_FALSE(OnText(layout, text, first_text + letter, first_line, line, Width));
-		CHECK_FALSE(OnText(layout, text, short_end + letter, second_line, line, Width));
+		CHECK_FALSE(OnTextIn(laid, first_text + letter, first_line));
+		CHECK_FALSE(OnTextIn(laid, short_end + letter, second_line));
 	};
 
 	TEST_CASE("a point below the last line or above the first is not on text")
 	{
-		const Layout layout = LayOut(text, ParseMarkdown(text), letter * 8, line, indent, Width);
+		const Laid laid = Lay(text, narrow);
 
-		CHECK_FALSE(OnText(layout, text, letter, line * 2 + 1, line, Width));
-		CHECK_FALSE(OnText(layout, text, letter, -1, line, Width));
+		CHECK_FALSE(OnTextIn(laid, letter, line * 2 + 1));
+		CHECK_FALSE(OnTextIn(laid, letter, -1));
 	};
 
-	TEST_CASE("a point left of a bullet's text is not on text")
+	TEST_CASE("a point left of a bullet's text, or on the bullet, is not on text")
 	{
-		const Layout layout = LayOut(bullet, ParseMarkdown(bullet), indent + letter * 4, line, indent, Width);
+		const Laid laid = Lay(bullet, indent + letter * 4);
 
-		CHECK_FALSE(OnText(layout, bullet, before_bullet_text, first_line, line, Width));
-		CHECK(OnText(layout, bullet, indent + letter, first_line, line, Width));
+		CHECK_FALSE(OnTextIn(laid, before_bullet_text, first_line));
+		CHECK_FALSE(OnTextIn(laid, on_bullet, first_line));
+		CHECK(OnTextIn(laid, indent + letter, first_line));
 	};
 
-	TEST_CASE("a point on the bullet itself is not on text")
+	TEST_CASE("a point on a rule or a code back's margin is not on text")
 	{
-		const Layout layout = LayOut(bullet, ParseMarkdown(bullet), indent + letter * 4, line, indent, Width);
+		const Laid laid = Lay("a\n\n---\n\n```\nb\n```", wide);
 
-		CHECK_FALSE(OnText(layout, bullet, on_bullet, first_line, line, Width));
+		CHECK_FALSE(OnTextIn(laid, letter, OrnamentsOf(laid, OrnamentKind::Rule).at(0).y + line / 2));
+		CHECK_FALSE(OnTextIn(laid, letter * 5, PieceOf(laid, "b").y + line / 2));
+		CHECK(OnTextIn(laid, letter / 2, PieceOf(laid, "b").y + line / 2));
 	};
 
 	TEST_CASE("nothing laid out has no text")
 	{
-		CHECK_FALSE(OnText(Layout{ }, "", 0, 0, line, Width));
-	};
-};
-
-TEST_SUITE("Figures")
-{
-	TEST_CASE("a figure stands in its own paragraph between the words around it")
-	{
-		const std::string text = "before ![a](C:/b.png) after";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-
-		REQUIRE(paragraphs.size() == 3);
-		REQUIRE(paragraphs[1].runs.size() == 1);
-		CHECK(paragraphs[1].runs[0].style == Style::Image);
-		CHECK(Slice(text, paragraphs[1].runs[0]) == "C:/b.png");
-	};
-
-	TEST_CASE("the ways of writing a path all find it")
-	{
-		using Paths = std::vector<std::string>;
-
-		CHECK(FigurePaths("![a](C:\\b\\c.png)") == Paths{ "C:\\b\\c.png" });
-		CHECK(FigurePaths("![a](<C:/my shots/c.png>)") == Paths{ "C:/my shots/c.png" });
-		CHECK(FigurePaths("![a](C:/my shots/c.png)") == Paths{ "C:/my shots/c.png" });
-		CHECK(FigurePaths("![a](C:/b (1).png)") == Paths{ "C:/b (1).png" });
-		CHECK(FigurePaths("![](file:///C:/b.png)") == Paths{ "C:/b.png" });
-		CHECK(FigurePaths("![a](file:///C:/my%20shots/c.png)") == Paths{ "C:/my shots/c.png" });
-	};
-
-	TEST_CASE("what cannot be shown stays text")
-	{
-		CHECK(FigurePaths("![a](https://example.com/b.png)").empty());
-		CHECK(FigurePaths("![a](relative/b.png)").empty());
-		CHECK(FigurePaths("![a](C:/b.txt)").empty());
-		CHECK(FigurePaths("`![a](C:/b.png)`").empty());
-		CHECK(FigurePaths("```\n![a](C:/b.png)\n```").empty());
-		CHECK(FigurePaths("![a](C:/b.png").empty());
-	};
-
-	TEST_CASE("a figure takes the height it asks for, and offsets pass over it")
-	{
-		constexpr float width = 1000;
-		constexpr float figure = 100;
-
-		const std::string text = "one\n\n![a](C:/b.png)\n\ntwo";
-		const std::vector<Paragraph> paragraphs = ParseMarkdown(text);
-		const FigureHeight height = [](std::string_view, float) { return figure; };
-
-		const Layout layout = LayOut(text, paragraphs, width, line, indent, Width, height);
-
-		const auto shown = std::ranges::find(layout.pieces, Style::Image, &Piece::style);
-
-		REQUIRE(shown != layout.pieces.end());
-
-		const float below = layout.pieces.back().y;
-
-		CHECK(below >= shown->y + figure);
-		CHECK(layout.height >= below + line);
-		CHECK(OffsetAt(layout, text, 0, below, line, Width) == text.find("two"));
+		CHECK_FALSE(OnText(Layout{ }, Document{ }, "", 0, 0, line, Width));
 	};
 };
 

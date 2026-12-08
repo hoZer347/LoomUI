@@ -92,6 +92,7 @@ namespace Loom
 		void Stick() { m_stick = true; };
 
 		static ImVec2 Fit(const ImageCache::Entry& entry, ImVec2 space);
+		static ImVec2 FigureSize(const ImageCache::Entry& entry, float width);
 
 	private:
 		enum class Part : uint8_t
@@ -123,9 +124,9 @@ namespace Loom
 			float widgetHeight = 0;
 			TextLayout::Layout body;
 			TextLayout::Layout detail;
-			std::vector<TextLayout::Paragraph> paragraphs;
+			Markdown::Document bodyDocument;
 			uint32_t parsedRevision = UINT32_MAX;
-			std::vector<TextLayout::Paragraph> lines;
+			Markdown::Document detailDocument;
 			uint32_t linesRevision = UINT32_MAX;
 		};
 
@@ -139,7 +140,7 @@ namespace Loom
 		// The height of the transcript, up to and with the gap after its last shown row.
 		float Relay(float width);
 		void DrawBlock(size_t index, ImVec2 origin, float width);
-		void DrawLayout(const TextLayout::Layout& layout, std::string_view text, size_t index, Part part, ImVec2 origin, float width);
+		void DrawLayout(const TextLayout::Layout& layout, const Markdown::Document& document, std::string_view text, size_t index, Part part, ImVec2 origin, float width);
 		void DrawFigure(const std::string& path, ImVec2 at, float width);
 		void DrawImages(const std::vector<std::string>& images, ImVec2 at, float width);
 		float FigureSpace(const std::string& path, float width);

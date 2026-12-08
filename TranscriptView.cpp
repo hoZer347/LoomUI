@@ -6,6 +6,7 @@
 #include "imgui_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <ranges>
 #include <string>
@@ -39,20 +40,57 @@ namespace Loom
 		constexpr ImU32 error_text = IM_COL32(235, 110, 100, 255);
 		constexpr ImU32 link_text = IM_COL32(120, 170, 240, 255);
 		constexpr float link_line_drop = 1;
+		constexpr float italic_slant = 0.2f;
+		constexpr float strike_height = 0.55f;
+		constexpr float line_thickness = 1;
+		constexpr float box_side = 0.8f;
+		constexpr float box_rounding = 2;
+		constexpr float tick_thickness = 1.5f;
+		constexpr float number_gap = 4;
+		constexpr std::string_view number_suffix = ".";
+		constexpr ImVec2 tick_start = { 0.2f, 0.55f };
+		constexpr ImVec2 tick_turn = { 0.42f, 0.75f };
+		constexpr ImVec2 tick_end = { 0.8f, 0.28f };
+		constexpr ImU32 tick_colour = IM_COL32(30, 30, 34, 255);
+		constexpr ImU32 quote_bar_colour = IM_COL32(150, 150, 160, 160);
+		constexpr ImU32 rule_colour = IM_COL32(150, 150, 160, 130);
+		constexpr ImU32 table_head_back = IM_COL32(255, 255, 255, 22);
+		constexpr ImU32 table_line_colour = IM_COL32(150, 150, 160, 130);
 
 		using Row = TranscriptView::Row;
 
-		ImU32 ColorOf(Style style, ImU32 plain)
+		bool Has(
+			Markdown::Marks marks,
+			Markdown::Marks mark)
 		{
-			switch (style)
-			{
-			case Style::Strong: return strong_text;
-			case Style::Code:
-			case Style::Fence: return code_text;
-			case Style::Added: return added_text;
-			case Style::Removed: return removed_text;
-			default: return plain;
-			};
+			return (marks & mark) != 0;
+		};
+
+		ImU32 ColorOf(
+			Markdown::Marks marks,
+			ImU32 plain)
+		{
+			if (Has(marks, Markdown::Mark::added))
+				return added_text;
+
+			if (Has(marks, Markdown::Mark::removed))
+				return removed_text;
+
+			if (Has(marks, Markdown::Mark::code | Markdown::Mark::fence))
+				return code_text;
+
+			if (Has(marks, Markdown::Mark::strong | Markdown::Mark::heading))
+				return strong_text;
+
+			return plain;
+		};
+
+		bool Extends(
+			const Markdown::Document& grown,
+			const Markdown::Document& old)
+		{
+			return grown.strings.size() >= old.strings.size()
+				&& std::equal(old.strings.begin(), old.strings.end(), grown.strings.begin());
 		};
 
 		bool IsWidget(const Row& row)
@@ -95,6 +133,11 @@ namespace Loom
 		const float scale = Images::Scale((float)entry.width, (float)entry.height, space.x, space.y);
 
 		return { entry.width * scale, entry.height * scale };
+	};
+
+	ImVec2 TranscriptView::FigureSize(const ImageCache::Entry& entry, float width)
+	{
+		return Fit(entry, { std::min(width, (float)entry.width), std::min(figure_max_height, (float)entry.height) });
 	};
 
 	void TranscriptView::Reset()
@@ -170,12 +213,12 @@ namespace Loom
 					laid.body = { };
 					if (row.open && laid.linesRevision != row.revision)
 					{
-						laid.lines = ParseLines(row.detail, row.diff);
+						laid.detailDocument = Markdown::Lines(row.detail, row.diff);
 						laid.linesRevision = row.revision;
 					};
 
 					laid.detail = row.open
-						? LayOut(row.detail, laid.lines, width - indent_width, line, indent_width, measure)
+						? LayOut(row.detail, laid.detailDocument, width - indent_width, line, indent_width, measure)
 						: Layout{ };
 					laid.height = row.hidden
 						? 0
@@ -186,33 +229,33 @@ namespace Loom
 					if (row.kind == Row::Kind::Markdown)
 					{
 						const bool parsed = laid.parsedRevision == row.revision;
-						std::vector<Paragraph> paragraphs = parsed ? std::vector<Paragraph>{ } : ParseMarkdown(row.text);
-						const size_t same = sameWidth && !parsed
-							? (size_t)(std::ranges::mismatch(paragraphs, laid.paragraphs).in1 - paragraphs.begin())
+						Markdown::Document document = parsed ? Markdown::Document{ } : Markdown::Parse(row.text);
+						const size_t same = sameWidth && !parsed && Extends(document, laid.bodyDocument)
+							? (size_t)(std::ranges::mismatch(document.blocks, laid.bodyDocument.blocks).in1 - document.blocks.begin())
 							: 0;
 
 						const FigureHeight figureHeight = [this, &row](std::string_view path, float space)
 						{
-							return FigureSpace(ShownPath(row, FigureFile(path)), space);
+							return FigureSpace(ShownPath(row, std::string(path)), space);
 						};
 
 						if (!parsed)
 						{
-							laid.paragraphs = std::move(paragraphs);
+							laid.bodyDocument = std::move(document);
 							laid.parsedRevision = row.revision;
 						};
 
-						Extend(laid.body, row.text, laid.paragraphs, same, bodyWidth, line, indent_width, measure, figureHeight);
+						Extend(laid.body, row.text, laid.bodyDocument, same, bodyWidth, line, indent_width, measure, figureHeight);
 					}
 					else
 					{
-						if (laid.linesRevision != row.revision)
+						if (laid.parsedRevision != row.revision)
 						{
-							laid.lines = ParseLines(row.text, false);
-							laid.linesRevision = row.revision;
+							laid.bodyDocument = Markdown::Lines(row.text, false);
+							laid.parsedRevision = row.revision;
 						};
 
-						laid.body = LayOut(row.text, laid.lines, bodyWidth, line, indent_width, measure);
+						laid.body = LayOut(row.text, laid.bodyDocument, bodyWidth, line, indent_width, measure);
 					};
 
 					laid.height = row.hidden ? 0 : laid.body.height + ImagesHeight(ImagesOf(row), bodyWidth) + offset.y * 2;
@@ -230,7 +273,7 @@ namespace Loom
 	void TranscriptView::ImagesChanged(const Source& source)
 	{
 		for (size_t index = 0; index < std::min(source.Count(), m_laid.size()); index++)
-			if (!ImagesOf(source.At(index)).empty() || std::ranges::any_of(m_laid[index].paragraphs, IsFigure))
+			if (!ImagesOf(source.At(index)).empty() || std::ranges::any_of(m_laid[index].bodyDocument.blocks, [](const Markdown::Block& block) { return block.kind == Markdown::BlockKind::Figure; }))
 				m_laid[index].width = -1;
 	};
 
@@ -357,13 +400,13 @@ namespace Loom
 
 			const ImVec2 origin = DetailOrigin();
 
-			return { index, Part::Detail, OffsetAt(laid.detail, row.detail,
+			return { index, Part::Detail, OffsetAt(laid.detail, laid.detailDocument, row.detail,
 				point.x - origin.x, point.y - laid.top - origin.y, line, ChatInput::FontMeasure()) };
 		};
 
 		const ImVec2 offset = BodyOffset(row);
 
-		return { index, Part::Body, OffsetAt(laid.body, row.text,
+		return { index, Part::Body, OffsetAt(laid.body, laid.bodyDocument, row.text,
 			point.x - offset.x, point.y - laid.top - offset.y, line, ChatInput::FontMeasure()) };
 	};
 
@@ -386,13 +429,13 @@ namespace Loom
 		const Laid& laid = m_laid[index];
 		const ImVec2 offset = detail ? DetailOrigin() : BodyOffset(row);
 		const std::string_view text = detail ? row.detail : row.text;
-		const Piece* const piece = TextLayout::LinkAt(detail ? laid.detail : laid.body, text,
+		const Piece* const piece = TextLayout::LinkAt(detail ? laid.detail : laid.body, detail ? laid.detailDocument : laid.bodyDocument, text,
 			point.x - offset.x, point.y - laid.top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure());
 
 		if (piece == nullptr)
 			return false;
 
-		url = std::string(LinkOf(text, *piece));
+		url = std::string(Markdown::StringOf(detail ? laid.detailDocument : laid.bodyDocument, piece->link));
 
 		return true;
 	};
@@ -414,7 +457,7 @@ namespace Loom
 
 		const ImVec2 offset = BodyOffset(row);
 
-		return OnText(m_laid[index].body, row.text,
+		return OnText(m_laid[index].body, m_laid[index].bodyDocument, row.text,
 			point.x - offset.x, point.y - m_laid[index].top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure());
 	};
 
@@ -463,7 +506,7 @@ namespace Loom
 				std::string url;
 				const bool onText = clicked && TextLink(point, url);
 
-				if (onText && IsWebUrl(url))
+				if (onText && Markdown::IsWebUrl(url))
 					m_source->OpenLink(url);
 
 				size_t linked = 0;
@@ -500,6 +543,7 @@ namespace Loom
 
 	void TranscriptView::DrawLayout(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		size_t index,
 		Part part,
@@ -519,10 +563,88 @@ namespace Loom
 		const std::pair<size_t, size_t> selected = SelectedIn(index, part, text.size());
 		const char* const source = text.data();
 
-		auto visible = std::ranges::lower_bound(layout.pieces, clipTop - origin.y, { }, &Piece::y);
+		for (const Ornament& ornament : layout.ornaments)
+		{
+			const ImVec2 at = { origin.x + ornament.x, origin.y + ornament.y };
+			const ImVec2 end = { at.x + ornament.width, at.y + ornament.height };
 
-		if (visible != layout.pieces.begin() && std::prev(visible)->style == Style::Image)
-			visible--;
+			if (at.y > clipBottom)
+				break;
+
+			if (end.y < clipTop)
+				continue;
+
+			switch (ornament.kind)
+			{
+			case OrnamentKind::Bullet:
+			{
+				const ImVec2 centre = { at.x + bullet_radius, at.y + size / 2 };
+
+				if (ornament.depth == 0)
+					draw->AddCircleFilled(centre, bullet_radius, plain);
+				else draw->AddCircle(centre, bullet_radius, plain);
+
+				break;
+			};
+			case OrnamentKind::Number:
+			{
+				const std::string label = std::to_string(ornament.text) + std::string(number_suffix);
+
+				draw->AddText(font, size, { end.x - measure(label) - number_gap, at.y }, plain, label.c_str());
+				break;
+			};
+			case OrnamentKind::Box:
+			case OrnamentKind::TickedBox:
+			{
+				const float side = size * box_side;
+				const ImVec2 min = { at.x, at.y + (size - side) / 2 };
+				const ImVec2 max = { min.x + side, min.y + side };
+
+				if (ornament.kind == OrnamentKind::Box)
+				{
+					draw->AddRect(min, max, plain, box_rounding);
+					break;
+				};
+
+				const std::array<ImVec2, 3> tick = {
+					ImVec2(min.x + side * tick_start.x, min.y + side * tick_start.y),
+					ImVec2(min.x + side * tick_turn.x, min.y + side * tick_turn.y),
+					ImVec2(min.x + side * tick_end.x, min.y + side * tick_end.y) };
+
+				draw->AddRectFilled(min, max, plain, box_rounding);
+				draw->AddPolyline(tick.data(), (int)tick.size(), tick_colour, ImDrawFlags_None, tick_thickness);
+				break;
+			};
+			case OrnamentKind::QuoteBar:
+				draw->AddRectFilled(at, end, quote_bar_colour);
+				break;
+			case OrnamentKind::CodeBack:
+				draw->AddRectFilled(at, end, code_back);
+				break;
+			case OrnamentKind::Rule:
+			{
+				const float middle = at.y + ornament.height / 2;
+
+				draw->AddRectFilled({ at.x, middle }, { end.x, middle + line_thickness }, rule_colour);
+				break;
+			};
+			case OrnamentKind::TableHead:
+				draw->AddRectFilled(at, end, table_head_back);
+				break;
+			case OrnamentKind::TableLine:
+				draw->AddRectFilled(at, end, table_line_colour);
+				break;
+			case OrnamentKind::Figure:
+			{
+				const std::string file(Markdown::StringOf(document, ornament.text));
+
+				DrawFigure(ShownPath(row, file), at, width - ornament.x);
+				break;
+			};
+			};
+		};
+
+		const auto visible = std::ranges::lower_bound(layout.pieces, clipTop - origin.y, { }, &Piece::y);
 
 		for (const Piece& piece : std::ranges::subrange(visible, layout.pieces.end()))
 		{
@@ -531,46 +653,58 @@ namespace Loom
 			if (at.y > clipBottom)
 				break;
 
-			if (piece.style == Style::Bullet)
-			{
-				draw->AddCircleFilled({ at.x + bullet_radius, at.y + size / 2 }, bullet_radius, plain);
-				continue;
-			};
+			const Markdown::Run run{ piece.begin, piece.end, piece.marks, piece.link, piece.shown };
+			const std::string_view words = Markdown::Shown(document, text, run);
 
-			const std::string_view words(source + piece.begin, piece.end - piece.begin);
-
-			if (piece.style == Style::Image)
-			{
-				DrawFigure(ShownPath(row, FigureFile(words)), at, width);
-				continue;
-			};
-
-			if (piece.style == Style::Fence)
-				draw->AddRectFilled({ origin.x, at.y }, { origin.x + width, at.y + line }, code_back);
-			else if (piece.style == Style::Code)
+			if (Has(piece.marks, Markdown::Mark::code) && !Has(piece.marks, Markdown::Mark::fence))
 				draw->AddRectFilled(at, { at.x + measure(words), at.y + line }, code_back);
 
-			const size_t from = std::clamp<size_t>(selected.first, piece.begin, piece.end);
-			const size_t to = std::clamp<size_t>(selected.second, piece.begin, piece.end);
-
-			if (from < to)
+			if (selected.first < selected.second)
 			{
-				const float left = at.x + measure(std::string_view(source + piece.begin, from - piece.begin));
-				const float right = at.x + measure(std::string_view(source + piece.begin, to - piece.begin));
-				draw->AddRectFilled({ left, at.y }, { right, at.y + line }, selection);
+				if (piece.shown != 0)
+				{
+					if (selected.first <= piece.begin && piece.end <= selected.second)
+						draw->AddRectFilled(at, { at.x + measure(words), at.y + line }, selection);
+				}
+				else
+				{
+					const size_t from = std::clamp<size_t>(selected.first, piece.begin, piece.end);
+					const size_t to = std::clamp<size_t>(selected.second, piece.begin, piece.end);
+
+					if (from < to)
+					{
+						const float left = at.x + measure(std::string_view(source + piece.begin, from - piece.begin));
+						const float right = at.x + measure(std::string_view(source + piece.begin, to - piece.begin));
+						draw->AddRectFilled({ left, at.y }, { right, at.y + line }, selection);
+					};
+				};
 			};
 
-			const bool textLink = piece.linkEnd > piece.linkBegin;
-			const ImU32 colour = textLink ? link_text : ColorOf(piece.style, plain);
+			const bool textLink = piece.link != 0;
+			const ImU32 colour = textLink ? link_text : ColorOf(piece.marks, plain);
+			const int firstVertex = draw->VtxBuffer.Size;
 
-			draw->AddText(font, size, at, colour, source + piece.begin, source + piece.end);
+			draw->AddText(font, size, at, colour, words.data(), words.data() + words.size());
+
+			if (Has(piece.marks, Markdown::Mark::emphasis))
+			{
+				const float baseline = at.y + size;
+
+				for (int vertex = firstVertex; vertex < draw->VtxBuffer.Size; vertex++)
+					draw->VtxBuffer[vertex].pos.x += (baseline - draw->VtxBuffer[vertex].pos.y) * italic_slant;
+			};
+
+			const std::string_view trimmed = words.substr(0, words.find_last_not_of(' ') + 1);
+
+			if (Has(piece.marks, Markdown::Mark::strike))
+			{
+				const float middle = at.y + size * strike_height;
+
+				draw->AddLine({ at.x, middle }, { at.x + measure(trimmed), middle }, colour, line_thickness);
+			};
 
 			if (link || textLink)
-			{
-				const std::string_view shown = words.substr(0, words.find_last_not_of(' ') + 1);
-
-				draw->AddLine({ at.x, at.y + size + link_line_drop }, { at.x + measure(shown), at.y + size + link_line_drop }, textLink ? link_text : plain);
-			};
+				draw->AddLine({ at.x, at.y + size + link_line_drop }, { at.x + measure(trimmed), at.y + size + link_line_drop }, textLink ? link_text : plain);
 		};
 	};
 
@@ -579,7 +713,7 @@ namespace Loom
 		const ImageCache::Entry& entry = m_images->Find(path);
 		const float line = ImGui::GetTextLineHeightWithSpacing();
 
-		return (entry.state == ImageCache::State::Ready ? Fit(entry, { width, figure_max_height }).y : line) + figure_gap;
+		return (entry.state == ImageCache::State::Ready ? FigureSize(entry, width).y : line) + figure_gap;
 	};
 
 	float TranscriptView::ImagesHeight(const std::vector<std::string>& images, float width)
@@ -608,7 +742,7 @@ namespace Loom
 		if (known.state != ImageCache::State::Ready)
 			return;
 
-		const ImVec2 size = Fit(known, { width, figure_max_height });
+		const ImVec2 size = FigureSize(known, width);
 		const ImVec2 end = { at.x + size.x, at.y + size.y };
 
 		if (end.y < draw->GetClipRectMin().y || at.y > draw->GetClipRectMax().y)
@@ -678,7 +812,7 @@ namespace Loom
 			if (row.open)
 			{
 				const ImVec2 detail = DetailOrigin();
-				DrawLayout(laid.detail, row.detail, index, Part::Detail, { at.x + detail.x, at.y + detail.y }, width - detail.x);
+				DrawLayout(laid.detail, laid.detailDocument, row.detail, index, Part::Detail, { at.x + detail.x, at.y + detail.y }, width - detail.x);
 				DrawImages(ImagesOf(row), { at.x + detail.x, at.y + detail.y + laid.detail.height }, width - detail.x);
 			};
 
@@ -692,7 +826,7 @@ namespace Loom
 			draw->AddRectFilled(at, { at.x + width, at.y + laid.height }, user_box, box_padding);
 
 		m_source->DrawLead(index, at);
-		DrawLayout(laid.body, row.text, index, Part::Body, { at.x + offset.x, at.y + offset.y }, bodyWidth);
+		DrawLayout(laid.body, laid.bodyDocument, row.text, index, Part::Body, { at.x + offset.x, at.y + offset.y }, bodyWidth);
 		DrawImages(ImagesOf(row), { at.x + offset.x, at.y + offset.y + laid.body.height }, bodyWidth);
 	};
 

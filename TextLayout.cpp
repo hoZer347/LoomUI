@@ -1,467 +1,61 @@
 #include "TextLayout.h"
 
-#include "Images.h"
-#include "Text.h"
-
 #include <algorithm>
-#include <cctype>
-#include <charconv>
 #include <cmath>
+#include <numeric>
 #include <string>
 #include <string_view>
+#include <vector>
 
 
 namespace Loom::TextLayout
 {
 	namespace
 	{
-		constexpr size_t tab_columns = 2;
-		constexpr size_t max_heading = 6;
-		constexpr std::string_view fence = "```";
-		constexpr std::string_view strong = "**";
-		constexpr std::string_view emphasis = "*";
-		constexpr std::string_view code = "`";
-		constexpr std::string_view figure_open = "![";
-		constexpr std::string_view figure_link = "](";
-		constexpr std::string_view file_scheme = "file:///";
-		constexpr std::string_view http_scheme = "http://";
-		constexpr std::string_view https_scheme = "https://";
-		constexpr std::string_view url_trailing = ".,:;!?'\"*_";
-
 		constexpr unsigned char two_byte_lead = 0xC0;
 		constexpr unsigned char three_byte_lead = 0xE0;
 		constexpr unsigned char four_byte_lead = 0xF0;
-		constexpr unsigned char non_ascii = 0x80;
-		constexpr unsigned char delete_control = 0x7F;
-
 
 		constexpr float blank_line = 0.5f;
+		constexpr float heading_rule_height = 0.25f;
+		constexpr float quote_bar_width = 3;
+		constexpr float table_line_width = 1;
+		constexpr float cell_padding_share = 0.5f;
+		constexpr float ordered_gap_share = 0.25f;
+		constexpr float centre_divisor = 2;
+		constexpr size_t max_rule_level = 2;
+		constexpr std::string_view widest_letter = "M";
+		constexpr std::string_view number_suffix = ".";
 
-		#pragma region Parsing
+		using Markdown::Align;
+		using Markdown::Block;
+		using Markdown::BlockKind;
+		using Markdown::Cell;
+		using Markdown::Container;
+		using Markdown::ContainerKind;
+		using Markdown::Run;
 
-		struct Link
+		struct Context
 		{
-			size_t begin = 0;
-			size_t end = 0;
-
-			bool Any() const { return end > begin; };
+			std::string_view text;
+			const Markdown::Document& document;
+			float width;
+			float lineHeight;
+			float indentWidth;
+			const Measure& measure;
+			const FigureHeight& figureHeight;
+			Layout& layout;
 		};
-
-		void Add(
-			std::vector<Run>& runs,
-			size_t begin,
-			size_t end,
-			Style style,
-			Link link = { })
-		{
-			if (begin < end)
-				runs.push_back({ (uint32_t)begin, (uint32_t)end, style, (uint32_t)link.begin, (uint32_t)link.end });
-		};
-
-		std::string_view MarkerAt(std::string_view text, size_t at, size_t end)
-		{
-			if (text[at] == code[0])
-				return code;
-
-			if (text.substr(at, strong.size()) == strong)
-				return strong;
-
-			if (text[at] == emphasis[0] && at + 1 < end && text[at + 1] != ' ')
-				return emphasis;
-
-			return { };
-		};
-
-		bool IsWordByte(char letter)
-		{
-			return std::isalnum((unsigned char)letter) || letter == '_' || (unsigned char)letter >= non_ascii;
-		};
-
-		// The length of an http:// or https:// start, 0 when text has neither.
-		size_t WebSchemeLength(std::string_view text)
-		{
-			if (Text::StartsWithNoCase(text, https_scheme))
-				return https_scheme.size();
-
-			return Text::StartsWithNoCase(text, http_scheme) ? http_scheme.size() : 0;
-		};
-
-		// The closing bracket of a link whose destination starts at begin. Paths
-		// hold spaces, and parentheses as long as they pair up.
-		size_t LinkEnd(std::string_view text, size_t begin, size_t end)
-		{
-			int depth = 0;
-
-			for (size_t at = begin; at < end; at++)
-			{
-				if (text[at] == '(')
-					depth++;
-				else if (text[at] == ')' && depth-- == 0)
-					return at;
-			};
-
-			return std::string_view::npos;
-		};
-
-		// The closing bracket of the label opened at open, nesting brackets.
-		size_t LabelEnd(std::string_view text, size_t open, size_t end)
-		{
-			int depth = 0;
-
-			for (size_t at = open + 1; at < end; at++)
-			{
-				if (text[at] == '[')
-					depth++;
-				else if (text[at] == ']' && depth-- == 0)
-					return at;
-			};
-
-			return std::string_view::npos;
-		};
-
-		// Where an ![image](destination) opening at at ends, at at itself when there is none.
-		size_t ImageEnd(std::string_view text, size_t at, size_t end)
-		{
-			if (text.substr(at, figure_open.size()) != figure_open)
-				return at;
-
-			const size_t close = LabelEnd(text, at + 1, end);
-
-			if (close == std::string_view::npos || close + 1 >= end || text[close + 1] != '(')
-				return at;
-
-			const size_t paren = LinkEnd(text, close + 2, end);
-
-			return paren == std::string_view::npos ? at : paren + 1;
-		};
-
-		struct Markdown
-		{
-			size_t labelEnd = 0;
-			Link destination;
-			size_t next = 0;
-		};
-
-		// A [label](destination) opening at at.
-		bool ParseLink(std::string_view text, size_t at, size_t end, Markdown& link)
-		{
-			if (text[at] != '[' || (at > 0 && (text[at - 1] == '!' || text[at - 1] == '\\')))
-				return false;
-
-			const size_t close = LabelEnd(text, at, end);
-
-			if (close == std::string_view::npos || close == at + 1 || close + 1 >= end || text[close + 1] != '(')
-				return false;
-
-			const size_t paren = LinkEnd(text, close + 2, end);
-
-			if (paren == std::string_view::npos)
-				return false;
-
-			size_t begin = close + 2;
-			size_t stop = paren;
-
-			while (begin < stop && text[begin] == ' ')
-				begin++;
-
-			while (stop > begin && text[stop - 1] == ' ')
-				stop--;
-
-			if (begin < stop && text[begin] == '<')
-			{
-				const size_t angle = text.find('>', begin);
-
-				if (angle != std::string_view::npos && angle < stop)
-				{
-					begin++;
-					stop = angle;
-				};
-			}
-			else if (const size_t space = text.find(' ', begin); space < stop)
-				stop = space;
-
-			if (begin >= stop)
-				return false;
-
-			link = { close, { begin, stop }, paren + 1 };
-
-			return true;
-		};
-
-		size_t SchemeEnd(std::string_view text, size_t begin, size_t end)
-		{
-			size_t at = begin;
-
-			if (at >= end || !std::isalpha((unsigned char)text[at]))
-				return std::string_view::npos;
-
-			while (at < end && (std::isalnum((unsigned char)text[at]) || text[at] == '+' || text[at] == '.' || text[at] == '-'))
-				at++;
-
-			return at < end && text[at] == ':' ? at : std::string_view::npos;
-		};
-
-		// A <scheme:address> opening at at: the closing bracket.
-		size_t AutoLinkEnd(std::string_view text, size_t at, size_t end)
-		{
-			if (text[at] != '<')
-				return std::string_view::npos;
-
-			const size_t colon = SchemeEnd(text, at + 1, end);
-
-			if (colon == std::string_view::npos)
-				return colon;
-
-			for (size_t next = colon + 1; next < end; next++)
-			{
-				if (text[next] == '>')
-					return next > colon + 1 ? next : std::string_view::npos;
-
-				if (text[next] == ' ' || text[next] == '<')
-					break;
-			};
-
-			return std::string_view::npos;
-		};
-
-		// Where a bare http or https address starting at at ends, at at itself when there is none.
-		size_t BareUrlEnd(std::string_view text, size_t begin, size_t at, size_t end)
-		{
-			if (at > begin && (IsWordByte(text[at - 1]) || text[at - 1] == '/'))
-				return at;
-
-			const size_t scheme = WebSchemeLength(text.substr(at, end - at));
-
-			if (scheme == 0)
-				return at;
-
-			size_t stop = at + scheme;
-
-			while (stop < end && !std::isspace((unsigned char)text[stop]) && text[stop] != '<')
-				stop++;
-
-			while (stop > at + scheme)
-			{
-				const char last = text[stop - 1];
-
-				if (url_trailing.find(last) != std::string_view::npos)
-					stop--;
-				else if (last == ')' &&
-					std::count(text.begin() + at, text.begin() + stop, ')') > std::count(text.begin() + at, text.begin() + stop, '('))
-					stop--;
-				else break;
-			};
-
-			return stop > at + scheme ? stop : at;
-		};
-
-		void Inline(
-			std::string_view text,
-			size_t begin,
-			size_t end,
-			Style base,
-			Link link,
-			std::vector<Run>& runs)
-		{
-			size_t plain = begin;
-			size_t at = begin;
-
-			while (at < end)
-			{
-				if (const size_t image = ImageEnd(text, at, end); image != at)
-				{
-					at = image;
-					continue;
-				};
-
-				Markdown markdown;
-
-				if (!link.Any() && ParseLink(text, at, end, markdown))
-				{
-					Add(runs, plain, at, base, link);
-					Inline(text, at + 1, markdown.labelEnd, base, markdown.destination, runs);
-					at = plain = markdown.next;
-					continue;
-				};
-
-				if (const size_t close = AutoLinkEnd(text, at, end); close != std::string_view::npos)
-				{
-					Add(runs, plain, at, base, link);
-					Add(runs, at + 1, close, base, link.Any() ? link : Link{ at + 1, close });
-					at = plain = close + 1;
-					continue;
-				};
-
-				if (const size_t stop = BareUrlEnd(text, begin, at, end); stop != at)
-				{
-					Add(runs, plain, at, base, link);
-					Add(runs, at, stop, base, link.Any() ? link : Link{ at, stop });
-					at = plain = stop;
-					continue;
-				};
-
-				const std::string_view marker = MarkerAt(text, at, end);
-
-				if (marker.empty())
-				{
-					at++;
-					continue;
-				};
-
-				const size_t open = at + marker.size();
-				const size_t close = text.find(marker, open);
-
-				if (close == std::string_view::npos || close + marker.size() > end || close == open ||
-					(marker == emphasis && text[close - 1] == ' '))
-				{
-					at = open;
-					continue;
-				};
-
-				Add(runs, plain, at, base, link);
-
-				if (marker == code)
-					Add(runs, open, close, Style::Code, link);
-				else Inline(text, open, close, marker == strong ? Style::Strong : base, link, runs);
-
-				at = plain = close + marker.size();
-			};
-
-			Add(runs, plain, end, base, link);
-		};
-
-		template <typename Each>
-		void ForEachLine(std::string_view text, Each each)
-		{
-			size_t begin = 0;
-
-			while (begin <= text.size())
-			{
-				const size_t newline = text.find('\n', begin);
-				size_t end = newline == std::string_view::npos ? text.size() : newline;
-				const size_t next = end + 1;
-
-				if (end > begin && text[end - 1] == '\r')
-					end--;
-
-				each(begin, end);
-				begin = next;
-			};
-		};
-
-		bool IsRule(std::string_view line)
-		{
-			return line.size() >= fence.size() &&
-				line.find_first_not_of('-') == std::string_view::npos;
-		};
-
-		size_t HeadingMarks(std::string_view line)
-		{
-			const size_t marks = std::min(line.find_first_not_of('#'), line.size());
-
-			return marks >= 1 && marks <= max_heading && marks < line.size() && line[marks] == ' ' ? marks : 0;
-		};
-
-		bool IsBullet(std::string_view line)
-		{
-			return line.size() > 1 &&
-				(line[0] == '-' || line[0] == '*' || line[0] == '+') &&
-				line[1] == ' ';
-		};
-
-		struct Figure
-		{
-			size_t begin = 0;
-			size_t pathBegin = 0;
-			size_t pathEnd = 0;
-			size_t end = 0;
-		};
-
-		bool NextFigure(std::string_view text, size_t begin, size_t end, Figure& figure)
-		{
-			for (size_t at = text.find(figure_open, begin); at != std::string_view::npos && at < end;
-				at = text.find(figure_open, at + 1))
-			{
-				const size_t link = text.find(figure_link, at);
-
-				if (link == std::string_view::npos || link >= end || (at > 0 && text[at - 1] == code[0]))
-					continue;
-
-				size_t pathBegin = link + figure_link.size();
-				const size_t close = LinkEnd(text, pathBegin, end);
-
-				if (close == std::string_view::npos)
-					continue;
-
-				size_t pathEnd = close;
-
-				if (pathBegin < pathEnd && text[pathBegin] == '<' && text[pathEnd - 1] == '>')
-				{
-					pathBegin++;
-					pathEnd--;
-				};
-
-				const std::string path = FigureFile(text.substr(pathBegin, pathEnd - pathBegin));
-
-				if (Text::IsLocalDrivePath(path) && Images::IsImageFile(path))
-				{
-					figure = { at, pathBegin, pathEnd, close + 1 };
-					return true;
-				};
-			};
-
-			return false;
-		};
-
-		bool HasWords(std::string_view text)
-		{
-			return std::ranges::any_of(text,
-				[](char letter)
-				{
-					return std::isalnum((unsigned char)letter) || (unsigned char)letter >= two_byte_lead;
-				});
-		};
-
-		void ParseLine(std::string_view text, size_t begin, size_t end, std::vector<Paragraph>& paragraphs)
-		{
-			const std::string_view line = text.substr(begin, end - begin);
-			const size_t spaces = std::min(line.find_first_not_of(' '), line.size());
-			const std::string_view trimmed = line.substr(spaces);
-
-			Paragraph paragraph;
-
-			if (trimmed.empty() || IsRule(trimmed))
-			{
-				if (!paragraphs.empty() && !paragraphs.back().runs.empty())
-					paragraphs.push_back(std::move(paragraph));
-
-				return;
-			};
-
-			const size_t start = begin + spaces;
-
-			if (const size_t marks = HeadingMarks(trimmed))
-				Inline(text, start + marks + 1, end, Style::Strong, { }, paragraph.runs);
-			else if (IsBullet(trimmed))
-			{
-				paragraph.bullet = true;
-				paragraph.indent = (int)(spaces / tab_columns);
-				Inline(text, start + tab_columns, end, Style::Plain, { }, paragraph.runs);
-			}
-			else if (trimmed[0] == '>')
-				Inline(text, std::min(start + tab_columns, end), end, Style::Quote, { }, paragraph.runs);
-			else
-			{
-				paragraph.indent = (int)(spaces / tab_columns);
-				Inline(text, start, end, Style::Plain, { }, paragraph.runs);
-			};
-
-			paragraphs.push_back(std::move(paragraph));
-		};
-
-		#pragma endregion
 
 		#pragma region Placing
+
+		std::string_view ShownText(
+			const Markdown::Document& document,
+			std::string_view text,
+			const Piece& piece)
+		{
+			return Markdown::Shown(document, text, Run{ piece.begin, piece.end, piece.marks, piece.link, piece.shown });
+		};
 
 		// Places text on lines, joining what follows on from the last piece.
 		struct Placer
@@ -484,26 +78,30 @@ namespace Loom::TextLayout
 				size_t begin,
 				size_t end,
 				float advance,
-				Style style,
-				Link link)
+				const Run& run)
 			{
-				const bool joins = pieces.size() > firstOfParagraph &&
-					pieces.back().style == style &&
-					pieces.back().linkBegin == link.begin &&
-					pieces.back().linkEnd == link.end &&
-					pieces.back().y == y &&
-					pieces.back().end == begin;
+				const bool joins = pieces.size() > firstOfParagraph
+					&& run.shown == 0
+					&& pieces.back().shown == 0
+					&& pieces.back().marks == run.marks
+					&& pieces.back().link == run.link
+					&& pieces.back().y == y
+					&& pieces.back().end == begin;
 
 				if (joins)
 					pieces.back().end = (uint32_t)end;
-				else pieces.push_back({ (uint32_t)begin, (uint32_t)end, x, y, style, (uint32_t)link.begin, (uint32_t)link.end });
+				else pieces.push_back({ (uint32_t)begin, (uint32_t)end, x, y, run.marks, run.link, run.shown });
 
 				x += advance;
 			};
 		};
 
 		// How many bytes of token fit in space, ending on a code point.
-		size_t Fit(std::string_view token, float space, const Measure& measure, float& fitted)
+		size_t Fit(
+			std::string_view token,
+			float space,
+			const Measure& measure,
+			float& fitted)
 		{
 			size_t at = 0;
 			fitted = 0;
@@ -528,8 +126,7 @@ namespace Loom::TextLayout
 			std::string_view text,
 			size_t begin,
 			size_t end,
-			Style style,
-			Link link,
+			const Run& run,
 			const Measure& measure)
 		{
 			const bool spaced = text[end - 1] == ' ';
@@ -542,7 +139,7 @@ namespace Loom::TextLayout
 
 			if (word <= placer.width - placer.left)
 			{
-				placer.Place(begin, end, word + space, style, link);
+				placer.Place(begin, end, word + space, run);
 				return;
 			};
 
@@ -559,11 +156,514 @@ namespace Loom::TextLayout
 					fitted = measure(text.substr(at, fit));
 				};
 
-				placer.Place(at, at + fit, fitted, style, link);
+				placer.Place(at, at + fit, fitted, run);
 				at += fit;
 
 				if (at < wordEnd)
 					placer.NewLine();
+			};
+		};
+
+		void PlaceRuns(
+			Placer& placer,
+			const Context& context,
+			const std::vector<Run>& runs)
+		{
+			for (const Run& run : runs)
+			{
+				if (run.marks & Markdown::Mark::lineBreak)
+				{
+					placer.NewLine();
+					continue;
+				};
+
+				if (run.shown != 0)
+				{
+					const float advance = context.measure(Markdown::StringOf(context.document, run.shown));
+
+					if (placer.x > placer.left && placer.x + advance > placer.width)
+						placer.NewLine();
+
+					placer.Place(run.begin, run.end, advance, run);
+					continue;
+				};
+
+				const std::string_view runText = context.text.substr(0, run.end);
+				size_t at = run.begin;
+
+				while (at < run.end)
+				{
+					const size_t space = runText.find(' ', at);
+					const size_t end = space == std::string_view::npos ? run.end : space + 1;
+
+					PlaceWord(placer, context.text, at, end, run, context.measure);
+					at = end;
+				};
+			};
+		};
+
+		// Code keeps every space and wraps only when a line is wider than the width.
+		void PlaceCodeLine(
+			Placer& placer,
+			const Context& context,
+			const Run& run)
+		{
+			size_t at = run.begin;
+
+			while (at < run.end)
+			{
+				float fitted = 0;
+				size_t fit = Fit(context.text.substr(at, run.end - at), placer.width - placer.x, context.measure, fitted);
+
+				if (fit == 0)
+				{
+					fit = std::min(CodePointLength(context.text[at]), run.end - at);
+					fitted = context.measure(context.text.substr(at, fit));
+				};
+
+				placer.Place(at, at + fit, fitted, run);
+				at += fit;
+
+				if (at < run.end)
+					placer.NewLine();
+			};
+
+			placer.NewLine();
+		};
+
+		#pragma endregion
+
+		#pragma region Blocks
+
+		struct Columns
+		{
+			std::vector<float> lefts;
+			float content = 0;
+		};
+
+		bool IsList(const Container& container)
+		{
+			return container.kind != ContainerKind::Quote;
+		};
+
+		float ColumnWidth(
+			const Context& context,
+			const Container& container)
+		{
+			if (container.kind != ContainerKind::Ordered)
+				return context.indentWidth;
+
+			const float label = context.measure(std::to_string(std::max(container.number, container.widest)) + std::string(number_suffix));
+
+			return std::max(context.indentWidth, label + context.indentWidth * ordered_gap_share);
+		};
+
+		Columns ColumnsOf(
+			const Context& context,
+			const Block& block)
+		{
+			Columns columns;
+
+			for (const Container& container : block.containers)
+			{
+				columns.lefts.push_back(columns.content);
+				columns.content += ColumnWidth(context, container);
+			};
+
+			return columns;
+		};
+
+		void AddMarkers(
+			const Context& context,
+			const Block& block,
+			const Columns& columns,
+			float top)
+		{
+			uint8_t depth = 0;
+
+			for (size_t index = 0; index < block.containers.size(); index++)
+			{
+				const Container& container = block.containers[index];
+
+				if (!IsList(container))
+					continue;
+
+				if (container.marker)
+				{
+					Ornament marker;
+					marker.x = columns.lefts[index];
+					marker.y = top;
+					marker.width = ColumnWidth(context, container);
+					marker.height = context.lineHeight;
+
+					if (container.kind == ContainerKind::Ordered)
+					{
+						marker.kind = OrnamentKind::Number;
+						marker.text = container.number;
+					}
+					else if (container.kind == ContainerKind::Task)
+						marker.kind = container.checked ? OrnamentKind::TickedBox : OrnamentKind::Box;
+					else
+					{
+						marker.kind = OrnamentKind::Bullet;
+						marker.depth = depth;
+					};
+
+					context.layout.ornaments.push_back(marker);
+				};
+
+				depth++;
+			};
+		};
+
+		// Whether the block before sits in the same containers down to this depth.
+		bool SharesContainers(
+			const Block* previous,
+			const Block& block,
+			size_t depth)
+		{
+			if (previous == nullptr || previous->containers.size() <= depth)
+				return false;
+
+			for (size_t index = 0; index <= depth; index++)
+				if (block.containers[index].marker
+					|| previous->containers[index].kind != block.containers[index].kind)
+					return false;
+
+			return true;
+		};
+
+		void AddBars(
+			const Context& context,
+			const Block& block,
+			const Block* previous,
+			const Columns& columns,
+			float gapTop,
+			float top,
+			float bottom)
+		{
+			for (size_t index = 0; index < block.containers.size(); index++)
+			{
+				if (block.containers[index].kind != ContainerKind::Quote)
+					continue;
+
+				Ornament bar;
+				bar.kind = OrnamentKind::QuoteBar;
+				bar.x = columns.lefts[index];
+				bar.y = SharesContainers(previous, block, index) ? gapTop : top;
+				bar.width = quote_bar_width;
+				bar.height = bottom - bar.y;
+
+				context.layout.ornaments.push_back(bar);
+			};
+		};
+
+		float LayOutText(
+			const Context& context,
+			const Block& block,
+			float left,
+			float top)
+		{
+			Placer placer{ context.layout.pieces, context.width, context.lineHeight };
+			placer.left = left;
+			placer.x = left;
+			placer.y = top;
+			placer.firstOfParagraph = context.layout.pieces.size();
+
+			if (block.runs.empty() && block.kind == BlockKind::Paragraph)
+				return top + context.lineHeight * blank_line;
+
+			PlaceRuns(placer, context, block.runs);
+
+			float bottom = placer.y + context.lineHeight;
+
+			if (block.kind == BlockKind::Heading && block.level <= max_rule_level)
+			{
+				Ornament rule;
+				rule.kind = OrnamentKind::Rule;
+				rule.x = left;
+				rule.y = bottom;
+				rule.width = context.width - left;
+				rule.height = context.lineHeight * heading_rule_height;
+
+				context.layout.ornaments.push_back(rule);
+				bottom += rule.height;
+			};
+
+			return bottom;
+		};
+
+		float LayOutCode(
+			const Context& context,
+			const Block& block,
+			float left,
+			float top)
+		{
+			if (block.runs.empty())
+				return top;
+
+			Placer placer{ context.layout.pieces, context.width, context.lineHeight };
+			placer.left = left;
+			placer.x = left;
+			placer.y = top;
+			placer.firstOfParagraph = context.layout.pieces.size();
+
+			for (const Run& run : block.runs)
+				PlaceCodeLine(placer, context, run);
+
+			Ornament back;
+			back.kind = OrnamentKind::CodeBack;
+			back.x = left;
+			back.y = top;
+			back.width = context.width - left;
+			back.height = placer.y - top;
+
+			context.layout.ornaments.push_back(back);
+
+			return placer.y;
+		};
+
+		float CellWidth(
+			const Context& context,
+			const Cell& cell)
+		{
+			float widest = 0;
+			float line = 0;
+
+			for (const Run& run : cell.runs)
+			{
+				if (run.marks & Markdown::Mark::lineBreak)
+				{
+					widest = std::max(widest, line);
+					line = 0;
+					continue;
+				};
+
+				line += context.measure(Markdown::Shown(context.document, context.text, run));
+			};
+
+			return std::max(widest, line);
+		};
+
+		std::vector<float> ColumnWidths(
+			const Context& context,
+			const Block& block,
+			float available,
+			float padding)
+		{
+			std::vector<float> widths(block.columns.size(), 2 * padding);
+
+			for (const std::vector<Cell>& row : block.rows)
+				for (size_t column = 0; column < widths.size() && column < row.size(); column++)
+					widths[column] = std::max(widths[column], CellWidth(context, row[column]) + 2 * padding);
+
+			const float total = std::accumulate(widths.begin(), widths.end(), 0.0f);
+
+			if (total <= available)
+				return widths;
+
+			const float share = available / widths.size();
+			const float smallest = context.measure(widest_letter) + 2 * padding;
+			float flexible = 0;
+			float fixed = 0;
+
+			for (const float width : widths)
+				(width > share ? flexible : fixed) += width;
+
+			const float scale = std::max(0.0f, available - fixed) / flexible;
+
+			for (float& width : widths)
+				if (width > share)
+					width = std::max(smallest, width * scale);
+
+			return widths;
+		};
+
+		void AlignCell(
+			const Context& context,
+			size_t first,
+			float inner,
+			Align align)
+		{
+			if (align != Align::Centre && align != Align::Right)
+				return;
+
+			std::vector<Piece>& pieces = context.layout.pieces;
+			size_t at = first;
+
+			while (at < pieces.size())
+			{
+				size_t end = at;
+
+				while (end < pieces.size() && pieces[end].y == pieces[at].y)
+					end++;
+
+				std::string_view last = ShownText(context.document, context.text, pieces[end - 1]);
+
+				if (last.ends_with(' '))
+					last.remove_suffix(1);
+
+				const float lineWidth = pieces[end - 1].x + context.measure(last) - pieces[at].x;
+				const float gap = std::max(0.0f, inner - lineWidth);
+				const float shift = align == Align::Right ? gap : gap / centre_divisor;
+
+				for (size_t piece = at; piece < end; piece++)
+					pieces[piece].x += shift;
+
+				at = end;
+			};
+		};
+
+		float LayOutTable(
+			const Context& context,
+			const Block& block,
+			float left,
+			float top)
+		{
+			if (block.rows.empty() || block.columns.empty())
+				return top;
+
+			const float padding = context.indentWidth * cell_padding_share;
+			const std::vector<float> widths = ColumnWidths(context, block, context.width - left, padding);
+			const float total = std::accumulate(widths.begin(), widths.end(), 0.0f);
+
+			std::vector<Piece>& pieces = context.layout.pieces;
+			std::vector<float> rowTops;
+			float y = top;
+
+			for (const std::vector<Cell>& row : block.rows)
+			{
+				rowTops.push_back(y);
+
+				const size_t rowFirst = pieces.size();
+				float bottom = y + context.lineHeight;
+				float columnLeft = left;
+
+				for (size_t column = 0; column < widths.size(); column++)
+				{
+					if (column < row.size())
+					{
+						Placer placer{ pieces, columnLeft + widths[column] - padding, context.lineHeight };
+						placer.left = columnLeft + padding;
+						placer.x = placer.left;
+						placer.y = y;
+						placer.firstOfParagraph = pieces.size();
+
+						PlaceRuns(placer, context, row[column].runs);
+						AlignCell(context, placer.firstOfParagraph, widths[column] - 2 * padding, block.columns[column]);
+
+						bottom = std::max(bottom, placer.y + context.lineHeight);
+					};
+
+					columnLeft += widths[column];
+				};
+
+				std::stable_sort(
+					pieces.begin() + rowFirst,
+					pieces.end(),
+					[](const Piece& a, const Piece& b)
+				{
+					return a.y != b.y ? a.y < b.y : a.x < b.x;
+				});
+
+				y = bottom;
+			};
+
+			rowTops.push_back(y);
+
+			const size_t headRows = std::min<size_t>(block.headRows, block.rows.size());
+
+			if (headRows > 0)
+			{
+				Ornament head;
+				head.kind = OrnamentKind::TableHead;
+				head.x = left;
+				head.y = top;
+				head.width = total;
+				head.height = rowTops[headRows] - top;
+
+				context.layout.ornaments.push_back(head);
+			};
+
+			for (size_t index = 0; index < rowTops.size(); index++)
+			{
+				Ornament line;
+				line.kind = OrnamentKind::TableLine;
+				line.x = left;
+				line.y = index + 1 == rowTops.size() ? y - table_line_width : rowTops[index];
+				line.width = total;
+				line.height = table_line_width;
+
+				context.layout.ornaments.push_back(line);
+			};
+
+			float columnLeft = left;
+
+			for (size_t index = 0; index <= widths.size(); index++)
+			{
+				Ornament line;
+				line.kind = OrnamentKind::TableLine;
+				line.x = index == widths.size() ? columnLeft - table_line_width : columnLeft;
+				line.y = top;
+				line.width = table_line_width;
+				line.height = y - top;
+
+				context.layout.ornaments.push_back(line);
+
+				if (index < widths.size())
+					columnLeft += widths[index];
+			};
+
+			return y;
+		};
+
+		float LayOutBlock(
+			const Context& context,
+			const Block& block,
+			float left,
+			float top)
+		{
+			switch (block.kind)
+			{
+				case BlockKind::Code:
+					return LayOutCode(context, block, left, top);
+
+				case BlockKind::Table:
+					return LayOutTable(context, block, left, top);
+
+				case BlockKind::Rule:
+				{
+					Ornament rule;
+					rule.kind = OrnamentKind::Rule;
+					rule.x = left;
+					rule.y = top;
+					rule.width = context.width - left;
+					rule.height = context.lineHeight;
+
+					context.layout.ornaments.push_back(rule);
+
+					return top + rule.height;
+				};
+
+				case BlockKind::Figure:
+				{
+					Ornament figure;
+					figure.kind = OrnamentKind::Figure;
+					figure.x = left;
+					figure.y = top;
+					figure.width = context.width - left;
+					figure.text = block.path;
+					figure.height = context.figureHeight
+						? context.figureHeight(Markdown::StringOf(context.document, block.path), figure.width)
+						: context.lineHeight;
+
+					context.layout.ornaments.push_back(figure);
+
+					return top + figure.height;
+				};
+
+				default:
+					return LayOutText(context, block, left, top);
 			};
 		};
 
@@ -573,20 +673,19 @@ namespace Loom::TextLayout
 
 		const Piece* PieceAt(
 			const Layout& layout,
+			const Markdown::Document& document,
 			std::string_view text,
 			float x,
 			float y,
 			float lineHeight,
 			const Measure& measure)
 		{
-			const auto found = std::ranges::find_if(layout.pieces, [&](const Piece& piece)
+			const auto found = std::ranges::find_if(layout.pieces, [&document, text, x, y, lineHeight, &measure](const Piece& piece)
 			{
-				return piece.style != Style::Bullet &&
-					piece.style != Style::Image &&
-					y >= piece.y &&
-					y < piece.y + lineHeight &&
-					x >= piece.x &&
-					x < piece.x + measure(text.substr(piece.begin, piece.end - piece.begin));
+				return y >= piece.y
+					&& y < piece.y + lineHeight
+					&& x >= piece.x
+					&& x < piece.x + measure(ShownText(document, text, piece));
 			});
 
 			return found == layout.pieces.end() ? nullptr : &*found;
@@ -634,7 +733,7 @@ namespace Loom::TextLayout
 		#pragma endregion
 	};
 
-	#pragma region Parse
+	#pragma region Input
 
 	size_t CodePointLength(char lead)
 	{
@@ -647,23 +746,6 @@ namespace Loom::TextLayout
 			return 2;
 
 		return byte < four_byte_lead ? 3 : 4;
-	};
-
-	bool IsWebUrl(std::string_view url)
-	{
-		const size_t scheme = WebSchemeLength(url);
-
-		return scheme != 0 &&
-			url.size() > scheme &&
-			std::ranges::none_of(url, [](char letter) { return (unsigned char)letter <= ' ' || (unsigned char)letter == delete_control; });
-	};
-
-	std::string_view LinkOf(std::string_view text, const Piece& piece)
-	{
-		if (piece.linkEnd <= piece.linkBegin || piece.linkEnd > text.size())
-			return { };
-
-		return text.substr(piece.linkBegin, piece.linkEnd - piece.linkBegin);
 	};
 
 	int InputLines(std::string_view text, const Wrap& wrap)
@@ -729,132 +811,13 @@ namespace Loom::TextLayout
 		return { nearest, row.wrapped && nearest == row.end };
 	};
 
-	std::vector<Paragraph> ParseMarkdown(std::string_view text)
-	{
-		std::vector<Paragraph> paragraphs;
-		bool fenced = false;
-
-		ForEachLine(
-			text,
-			[text, &paragraphs, &fenced](size_t begin, size_t end)
-		{
-			const std::string_view line = text.substr(begin, end - begin);
-			const std::string_view trimmed = line.substr(std::min(line.find_first_not_of(' '), line.size()));
-
-			if (trimmed.starts_with(fence))
-			{
-				fenced = !fenced;
-				return;
-			};
-
-			if (fenced)
-			{
-				Paragraph paragraph;
-				paragraph.runs.push_back({ (uint32_t)begin, (uint32_t)end, Style::Fence });
-				paragraphs.push_back(std::move(paragraph));
-				return;
-			};
-
-			size_t from = begin;
-			Figure figure;
-
-			while (NextFigure(text, from, end, figure))
-			{
-				if (HasWords(text.substr(from, figure.begin - from)))
-					ParseLine(text, from, figure.begin, paragraphs);
-
-				Paragraph paragraph;
-				paragraph.runs.push_back({ (uint32_t)figure.pathBegin, (uint32_t)figure.pathEnd, Style::Image });
-				paragraphs.push_back(std::move(paragraph));
-				from = figure.end;
-			};
-
-			if (from == begin || HasWords(text.substr(from, end - from)))
-				ParseLine(text, from, end, paragraphs);
-		});
-
-		while (!paragraphs.empty() && paragraphs.back().runs.empty())
-			paragraphs.pop_back();
-
-		return paragraphs;
-	};
-
-	bool IsFigure(const Paragraph& paragraph)
-	{
-		return paragraph.runs.size() == 1 && paragraph.runs[0].style == Style::Image;
-	};
-
-	std::string FigureFile(std::string_view link)
-	{
-		if (!link.starts_with(file_scheme))
-			return std::string(link);
-
-		constexpr size_t escape_length = 3;
-		constexpr int hex = 16;
-
-		const std::string_view path = link.substr(file_scheme.size());
-		std::string file;
-
-		for (size_t at = 0; at < path.size(); at++)
-		{
-			unsigned char letter = 0;
-
-			if (path[at] == '%' && at + escape_length <= path.size() &&
-				std::from_chars(path.data() + at + 1, path.data() + at + escape_length, letter, hex).ptr == path.data() + at + escape_length)
-			{
-				file += (char)letter;
-				at += escape_length - 1;
-			}
-			else file += path[at];
-		};
-
-		return file;
-	};
-
-	std::vector<std::string> FigurePaths(std::string_view text)
-	{
-		std::vector<std::string> paths;
-
-		if (text.find(figure_open) == std::string_view::npos)
-			return paths;
-
-		for (const Paragraph& paragraph : ParseMarkdown(text))
-			if (IsFigure(paragraph))
-				paths.push_back(FigureFile(text.substr(paragraph.runs[0].begin, paragraph.runs[0].end - paragraph.runs[0].begin)));
-
-		return paths;
-	};
-
-	std::vector<Paragraph> ParseLines(std::string_view text, bool diff)
-	{
-		std::vector<Paragraph> paragraphs;
-
-		ForEachLine(
-			text,
-			[text, diff, &paragraphs](size_t begin, size_t end)
-		{
-			Style style = Style::Plain;
-
-			if (diff && begin != end && text[begin] == '+')
-				style = Style::Added;
-			else if (diff && begin != end && text[begin] == '-')
-				style = Style::Removed;
-
-			Paragraph paragraph;
-			Add(paragraph.runs, begin, end, style);
-			paragraphs.push_back(std::move(paragraph));
-		});
-
-		return paragraphs;
-	};
-
 	#pragma endregion
 
 	#pragma region Layout
 
 	Layout LayOut(
 		std::string_view text,
-		const std::vector<Paragraph>& paragraphs,
+		const Markdown::Document& document,
 		float width,
 		float lineHeight,
 		float indentWidth,
@@ -862,7 +825,7 @@ namespace Loom::TextLayout
 		const FigureHeight& figureHeight)
 	{
 		Layout layout;
-		Extend(layout, text, paragraphs, 0, width, lineHeight, indentWidth, measure, figureHeight);
+		Extend(layout, text, document, 0, width, lineHeight, indentWidth, measure, figureHeight);
 
 		return layout;
 	};
@@ -870,7 +833,7 @@ namespace Loom::TextLayout
 	void Extend(
 		Layout& layout,
 		std::string_view text,
-		const std::vector<Paragraph>& paragraphs,
+		const Markdown::Document& document,
 		size_t from,
 		float width,
 		float lineHeight,
@@ -878,67 +841,47 @@ namespace Loom::TextLayout
 		const Measure& measure,
 		const FigureHeight& figureHeight)
 	{
-		Placer placer{ layout.pieces, width, lineHeight };
-		placer.y = layout.height;
+		float y = layout.height;
 
 		if (from < layout.starts.size())
 		{
 			layout.pieces.resize(layout.starts[from].piece);
-			placer.y = layout.starts[from].y;
+			layout.ornaments.resize(layout.starts[from].ornament);
+			y = layout.starts[from].y;
 			layout.starts.resize(from);
 		};
 
-		for (size_t index = from; index < paragraphs.size(); index++)
+		const Context context{ text, document, width, lineHeight, indentWidth, measure, figureHeight, layout };
+
+		for (size_t index = layout.starts.size(); index < document.blocks.size(); index++)
 		{
-			const Paragraph& paragraph = paragraphs[index];
+			const Block& block = document.blocks[index];
+			const Block* const previous = index > 0 ? &document.blocks[index - 1] : nullptr;
+			const size_t firstOrnament = layout.ornaments.size();
+			const float gapTop = y;
 
-			layout.starts.push_back({ (uint32_t)layout.pieces.size(), placer.y });
+			layout.starts.push_back({ (uint32_t)layout.pieces.size(), (uint32_t)firstOrnament, y });
 
-			if (paragraph.runs.empty())
+			if (block.spaced)
+				y += lineHeight * blank_line;
+
+			const float top = y;
+			const Columns columns = ColumnsOf(context, block);
+
+			AddMarkers(context, block, columns, top);
+			y = LayOutBlock(context, block, columns.content, top);
+			AddBars(context, block, previous, columns, gapTop, top, y);
+
+			std::stable_sort(
+				layout.ornaments.begin() + firstOrnament,
+				layout.ornaments.end(),
+				[](const Ornament& a, const Ornament& b)
 			{
-				placer.y += lineHeight * blank_line;
-				continue;
-			};
-
-			if (IsFigure(paragraph))
-			{
-				const Run& path = paragraph.runs[0];
-
-				layout.pieces.push_back({ path.begin, path.end, 0, placer.y, Style::Image });
-				placer.y += figureHeight ? figureHeight(text.substr(path.begin, path.end - path.begin), width) : lineHeight;
-				continue;
-			};
-
-			placer.left = indentWidth * paragraph.indent;
-
-			if (paragraph.bullet)
-			{
-				layout.pieces.push_back({ 0, 0, placer.left, placer.y, Style::Bullet });
-				placer.left += indentWidth;
-			};
-
-			placer.x = placer.left;
-			placer.firstOfParagraph = layout.pieces.size();
-
-			for (const Run& run : paragraph.runs)
-			{
-				const std::string_view runText = text.substr(0, run.end);
-				size_t at = run.begin;
-
-				while (at < run.end)
-				{
-					const size_t space = runText.find(' ', at);
-					const size_t end = space == std::string_view::npos ? run.end : space + 1;
-
-					PlaceWord(placer, text, at, end, run.style, { run.linkBegin, run.linkEnd }, measure);
-					at = end;
-				};
-			};
-
-			placer.y += lineHeight;
+				return a.y < b.y;
+			});
 		};
 
-		layout.height = placer.y;
+		layout.height = y;
 	};
 
 	#pragma endregion
@@ -947,31 +890,32 @@ namespace Loom::TextLayout
 
 	size_t OffsetAt(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		float x,
 		float y,
 		float lineHeight,
 		const Measure& measure)
 	{
-		const auto isText = [](const Piece& piece) { return piece.style != Style::Bullet && piece.style != Style::Image; };
-
 		const Piece* last = nullptr;
 
 		for (const Piece& piece : layout.pieces)
-			if (isText(piece))
-			{
-				if (last != nullptr && last->y != piece.y && last->y + lineHeight > y)
-					break;
+		{
+			if (last != nullptr && last->y != piece.y && last->y + lineHeight > y)
+				break;
 
-				if (last == nullptr || last->y != piece.y || x >= piece.x)
-					last = &piece;
+			if (last == nullptr || last->y != piece.y || x >= piece.x)
+				last = &piece;
 
-				if (last == &piece && x < piece.x)
-					return piece.begin;
-			};
+			if (last == &piece && x < piece.x)
+				return piece.begin;
+		};
 
 		if (last == nullptr)
 			return 0;
+
+		if (last->shown != 0)
+			return x < last->x + measure(ShownText(document, text, *last)) / centre_divisor ? last->begin : last->end;
 
 		float at = last->x;
 		size_t offset = last->begin;
@@ -993,26 +937,28 @@ namespace Loom::TextLayout
 
 	bool OnText(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		float x,
 		float y,
 		float lineHeight,
 		const Measure& measure)
 	{
-		return PieceAt(layout, text, x, y, lineHeight, measure) != nullptr;
+		return PieceAt(layout, document, text, x, y, lineHeight, measure) != nullptr;
 	};
 
 	const Piece* LinkAt(
 		const Layout& layout,
+		const Markdown::Document& document,
 		std::string_view text,
 		float x,
 		float y,
 		float lineHeight,
 		const Measure& measure)
 	{
-		const Piece* const piece = PieceAt(layout, text, x, y, lineHeight, measure);
+		const Piece* const piece = PieceAt(layout, document, text, x, y, lineHeight, measure);
 
-		return piece != nullptr && piece->linkEnd > piece->linkBegin ? piece : nullptr;
+		return piece != nullptr && piece->link != 0 ? piece : nullptr;
 	};
 
 	#pragma endregion
