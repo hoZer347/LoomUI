@@ -4534,6 +4534,45 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
     return n_components;
 }
 
+/* Extends a URL or WWW autolink past its host as GFM's extended autolinks do:
+ * up to whitespace, '<' or a resolved mark (an entity, code span or link),
+ * less trailing punctuation and unpaired ')'. */
+static void
+md_extend_permissive_url(MD_CTX* ctx, OFF url_beg, OFF* p_end, OFF line_end, MD_MARK** p_cursor)
+{
+    OFF host_end = *p_end;
+    OFF end = host_end;
+
+    while(end < line_end  &&  !ISUNICODEWHITESPACE(end)  &&  CH(end) != _T('<')) {
+        if(!ISALNUM(end)  &&  md_scan_right_for_resolved_mark(ctx, *p_cursor, end, p_cursor) != NULL)
+            break;
+        end++;
+    }
+
+    while(end > host_end) {
+        if(ISANYOF(end-1, _T("?!.,:*_~"))) {
+            end--;
+        } else if(CH(end-1) == _T(')')) {
+            int balance = 0;
+            OFF off;
+
+            for(off = url_beg; off < end; off++) {
+                if(CH(off) == _T('('))
+                    balance++;
+                else if(CH(off) == _T(')'))
+                    balance--;
+            }
+            if(balance >= 0)
+                break;
+            end--;
+        } else {
+            break;
+        }
+    }
+
+    *p_end = end;
+}
+
 static void
 md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 {
@@ -4581,35 +4620,10 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         return;
 
     if(opener->ch != '@') {
-        /* Scan for path segment. */
-        if(end < line_end  &&  CH(end) == _T('/')) {
-            if(md_analyze_permissive_autolink_segment(ctx, end+1, line_end, &end, false,
-                        _T('/'), _T(".+-_~%"), NULL, &right_cursor) < 0)
-                return;
-
-            /* Path can also end with additional '/' if its a directory. */
-            if(end < line_end  &&  CH(end) == _T('/'))
-                end++;
-        }
-
-        /* Scan for query segment. */
-        if(end < line_end  &&  CH(end) == _T('?')) {
-            if(md_analyze_permissive_autolink_segment(ctx, end+1, line_end, &end, false,
-                        _T('&'), _T("._=()"), _T("+-"), &right_cursor) < 0)
-                return;
-        }
-
-        /* Scan for fragment segment. */
-        if(end < line_end  &&  CH(end) == _T('#')) {
-            if(md_analyze_permissive_autolink_segment(ctx, end+1, line_end, &end, false,
-                        _T('\0'), NULL, _T(".-+_"), &right_cursor) < 0)
-                return;
-        }
-    }
-
-    /* Verify there's line boundary, whitespace, allowed punctuation or
-     * resolved closer mark just after the suspected autolink. */
-    if(end < line_end  &&  !ISUNICODEWHITESPACE(end)  &&  !ISANYOF(end, _T(")}].!?,;"))) {
+        md_extend_permissive_url(ctx, beg, &end, line_end, &right_cursor);
+    } else if(end < line_end  &&  !ISUNICODEWHITESPACE(end)  &&  !ISANYOF(end, _T(")}].!?,;"))) {
+        /* Verify there's line boundary, whitespace, allowed punctuation or
+         * resolved closer mark just after the suspected autolink. */
         MD_MARK* mark;
 
         mark = md_scan_right_for_resolved_mark(ctx, right_cursor, end, &right_cursor);
@@ -5324,6 +5338,37 @@ abort:
     return ret;
 }
 
+/* Counts the cells of a table row, as md_process_table_row() splits it. */
+static int
+md_count_table_row_cells(MD_CTX* ctx, OFF beg, OFF end, unsigned* p_count)
+{
+    MD_LINE line;
+    MD_MARK* mark = NULL;
+    unsigned n = 0;
+    int i;
+    int ret = 0;
+
+    line.beg = beg;
+    line.end = end;
+    MD_CHECK(md_analyze_inlines(ctx, &line, 1, true));
+
+    if(ctx->table_cell_boundaries_head < 0  ||
+       ctx->marks[ctx->table_cell_boundaries_head].beg > beg)
+        n++;
+    for(i = ctx->table_cell_boundaries_head; i >= 0; i = ctx->marks[i].next) {
+        mark = &ctx->marks[i];
+        n += mark->end - mark->beg;
+    }
+    if(mark == NULL || mark->end < end)
+        n++;
+    *p_count = n - 1;
+
+abort:
+    ctx->table_cell_boundaries_head = -1;
+    ctx->table_cell_boundaries_tail = -1;
+    return ret;
+}
+
 static int
 md_process_table_block_contents(MD_CTX* ctx, int col_count, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -5559,6 +5604,17 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
                 block->type = MD_BLOCK_P;
             }
         }
+    }
+
+    /* GFM: "The header row must match the delimiter row in the number of
+     * cells. If not, a table will not be recognized." */
+    if(block->type == MD_BLOCK_TABLE) {
+        const MD_LINE* lines = (const MD_LINE*)(block + 1);
+        unsigned n_head_cells;
+
+        MD_CHECK(md_count_table_row_cells(ctx, lines[0].beg, lines[0].end, &n_head_cells));
+        if(n_head_cells != block->data)
+            block->type = MD_BLOCK_P;
     }
 
     memset(&det, 0, sizeof(det));
