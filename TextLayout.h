@@ -30,6 +30,8 @@ namespace Loom::TextLayout
 		uint32_t begin = 0;
 		uint32_t end = 0;
 		Style style = Style::Plain;
+		uint32_t linkBegin = 0;
+		uint32_t linkEnd = 0;
 
 		bool operator==(const Run&) const = default;
 	};
@@ -51,6 +53,8 @@ namespace Loom::TextLayout
 		float x = 0;
 		float y = 0;
 		Style style = Style::Plain;
+		uint32_t linkBegin = 0;
+		uint32_t linkEnd = 0;
 
 		bool operator==(const Piece&) const = default;
 	};
@@ -76,6 +80,12 @@ namespace Loom::TextLayout
 	// Headings, lists, quotes, fences, **bold**, `code` and ![figures](absolute path).
 	// An unclosed marker stays as text, so a message reads the same while it streams in.
 	std::vector<Paragraph> ParseMarkdown(std::string_view text);
+
+	// Whether url is http or https, the only links a click opens.
+	bool IsWebUrl(std::string_view url);
+
+	// The destination of a link piece, empty when the piece is not a link.
+	std::string_view LinkOf(std::string_view text, const Piece& piece);
 
 	std::string FigureFile(std::string_view link);
 
@@ -118,6 +128,15 @@ namespace Loom::TextLayout
 
 	// Whether a point in the layout is on its text.
 	bool OnText(
+		const Layout& layout,
+		std::string_view text,
+		float x,
+		float y,
+		float lineHeight,
+		const Measure& measure);
+
+	// Whether a point in the layout is on a link: the piece under it, or nullptr.
+	const Piece* LinkAt(
 		const Layout& layout,
 		std::string_view text,
 		float x,
