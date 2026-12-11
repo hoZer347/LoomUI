@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <windows.h>
 
 using namespace Loom;
 
@@ -28,6 +29,8 @@ namespace
 {
 	constexpr const char* app_mode = "--loom-app";
 	constexpr const char* migrate_flag = "--loom-migrate";
+	constexpr const char* close_flag = "--loom-close";
+	constexpr const wchar_t* main_window_property = L"Loom.MainWindow";
 	constexpr const char* screenshot_argument = "--screenshot";
 	constexpr const char* project_argument = "--project";
 	constexpr const char* settings_folder = "Loom App Tests";
@@ -35,6 +38,8 @@ namespace
 	constexpr const char* settings_type = "LoomAppTests";
 	constexpr const char* capture_frames = "3";
 	constexpr int frames = 3;
+	constexpr const char* closing_frames = "100000";
+	constexpr int close_after = 120;
 	constexpr int settle_builds = 4;
 	constexpr int builds = frames * settle_builds;
 	constexpr int capture_width = 1280;
@@ -91,14 +96,15 @@ namespace
 	Run RunApp(
 		const TempFolder& folder,
 		const std::filesystem::path& capture,
-		const bool migrate = false)
+		const char* const flag = nullptr,
+		const char* const captureFrames = capture_frames)
 	{
 		std::vector<std::string> arguments{ app_mode, folder.path.string() };
 
-		if (migrate)
-			arguments.push_back(migrate_flag);
+		if (flag != nullptr)
+			arguments.push_back(flag);
 
-		arguments.insert(arguments.end(), { screenshot_argument, capture.string(), capture_frames, project_argument, folder.Project().string() });
+		arguments.insert(arguments.end(), { screenshot_argument, capture.string(), captureFrames, project_argument, folder.Project().string() });
 
 		const Finished finished = RunHidden(arguments);
 		Run run;
@@ -154,6 +160,25 @@ namespace
 
 namespace
 {
+	HWND MarkedWindow()
+	{
+		HWND marked = nullptr;
+
+		EnumThreadWindows(
+			GetCurrentThreadId(),
+			[](const HWND window, const LPARAM found)
+			{
+				if (GetPropW(window, main_window_property) != window)
+					return TRUE;
+
+				*reinterpret_cast<HWND*>(found) = window;
+				return FALSE;
+			},
+			reinterpret_cast<LPARAM>(&marked));
+
+		return marked;
+	};
+
 	struct Counts final
 	{
 		std::map<std::string, int> calls;
@@ -178,6 +203,7 @@ int LoomAppRun(int count, char** arguments)
 	_putenv_s("LOCALAPPDATA", arguments[2]);
 
 	const bool migrate = count > 3 && std::string_view(arguments[3]) == migrate_flag;
+	const bool close = count > 3 && std::string_view(arguments[3]) == close_flag;
 	Counts counts;
 
 	App::Callbacks callbacks;
@@ -255,7 +281,13 @@ int LoomAppRun(int count, char** arguments)
 	};
 
 	callbacks.panelsDrawn = [&counts] { counts.Add("panelsDrawn"); };
-	callbacks.frameDone = [&counts] { counts.Add("frameDone"); };
+	callbacks.frameDone = [&counts, close]
+	{
+		counts.Add("frameDone");
+
+		if (close && App::Frames() == close_after)
+			PostMessageW(MarkedWindow(), WM_CLOSE, 0, 0);
+	};
 	callbacks.presented = [&counts] { counts.Add("presented"); };
 	callbacks.stop = [&counts] { counts.Add("stop"); };
 
@@ -362,6 +394,18 @@ TEST_CASE("a screenshot that cannot be written exits with 1, after stopping")
 	CHECK_FALSE(std::filesystem::exists(folder.path / "Missing"));
 }
 
+TEST_CASE("a screenshot run closed through its marked main window stops and exits cleanly")
+{
+	const TempFolder folder;
+	const Run run = RunApp(folder, folder.Capture(), close_flag, closing_frames);
+
+	REQUIRE(run.exit == 0);
+	CHECK(run.Count("stop") == 1);
+	CHECK(run.Count("frames") > close_after);
+	CHECK(run.Count("frames") < std::atoi(closing_frames));
+	CHECK_FALSE(std::filesystem::exists(folder.Capture()));
+}
+
 #pragma endregion
 
 #pragma region Layout file
@@ -395,7 +439,7 @@ TEST_CASE("a layout the app changes on reading is written back and the run is ma
 
 	REQUIRE(RunApp(folder, folder.Capture()).exit == 0);
 
-	const Run migrated = RunApp(folder, folder.Capture(), true);
+	const Run migrated = RunApp(folder, folder.Capture(), migrate_flag);
 
 	REQUIRE(migrated.exit == 0);
 	CHECK(migrated.Text("migrated") == "1");

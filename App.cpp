@@ -42,6 +42,7 @@ namespace Loom
 		constexpr const char* screenshot_argument = "--screenshot";
 		constexpr const char* placement_file = "window.txt";
 		constexpr const char* layout_file = "imgui.ini";
+		constexpr const wchar_t* main_window_property = L"Loom.MainWindow";
 		constexpr float background_veil = 0.7f;
 		constexpr float opaque = 1.0f;
 		constexpr ImGuiCol veiled_colours[] =
@@ -341,6 +342,9 @@ namespace Loom
 
 		void Present()
 		{
+			if (app.hidden)
+				return;
+
 			if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
 			{
 				ImGui::RenderPlatformWindowsDefault();
@@ -408,7 +412,9 @@ namespace Loom
 		glfwSwapInterval(1);
 		glfwSetDropCallback(window, OnDrop);
 		glfwSetWindowContentScaleCallback(window, OnContentScale);
-		WindowFrame::SetIcon(glfwGetWin32Window(window));
+		const HWND mainWindow = glfwGetWin32Window(window);
+		WindowFrame::SetIcon(mainWindow);
+		SetPropW(mainWindow, main_window_property, mainWindow);
 
 		app.window = window;
 		app.frame.emplace();
@@ -522,6 +528,7 @@ namespace Loom
 		app.tabs.reset();
 
 		app.frame.reset();
+		RemovePropW(mainWindow, main_window_property);
 		glfwDestroyWindow(window);
 		glfwTerminate();
 
