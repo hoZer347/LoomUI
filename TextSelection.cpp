@@ -284,9 +284,16 @@ namespace Loom
 
 		const ImVec2 mouse = ImGui::GetMousePos();
 		const ImVec2 point = { mouse.x - at.x, mouse.y - at.y };
-		bool hovered = ImGui::ItemHoverable(bounds, piece, ImGuiItemFlags_None);
+		const ImGuiContext& context = *ImGui::GetCurrentContext();
+		bool hovered = ImGui::IsItemHovered()
+			&& (context.HoveredId == 0
+				|| context.HoveredId == piece
+				|| context.HoveredIdAllowOverlap);
 		bool held = false;
 		const bool onFrames = cached.frames.HandleMouse(cached.layout, cached.document, cached.text, point, hovered);
+
+		if (onFrames && hovered)
+			ImGui::SetHoveredID(piece);
 
 		if (m_dragging)
 			cached.frames.Follow(cached.layout, point);
