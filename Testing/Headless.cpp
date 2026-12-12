@@ -1,11 +1,44 @@
 #include "Headless.h"
 
+#include "ImGuiItemHooks.h"
+
+#include "doctest.h"
+
+#include <cstdio>
+#include <utility>
+#include <vector>
+
 
 namespace Loom::Testing
 {
 	namespace
 	{
 		constexpr ImVec2 no_position = { -1, -1 };
+		constexpr int frames_per_hover = 2;
+		constexpr size_t id_digits = 8;
+
+		struct ItemRects final : ImGuiItemListener
+		{
+			void ItemAdded(
+				const ImGuiID id,
+				const ImRect& rect) override
+			{
+				if (id != 0 && rect.GetWidth() > 0 && rect.GetHeight() > 0)
+					rects.push_back(rect);
+			};
+
+			void ItemLabelled(ImGuiID, const char*) override { };
+
+			std::vector<ImRect> rects;
+		};
+
+		std::string Hex(const ImGuiID id)
+		{
+			char text[id_digits + 1] = { };
+			std::snprintf(text, sizeof(text), "%08X", id);
+
+			return text;
+		};
 	};
 
 	Headless::Headless()
@@ -26,6 +59,12 @@ namespace Loom::Testing
 		io.IniFilename = nullptr;
 		io.DisplaySize = options.display;
 		io.DeltaTime = options.frameSeconds;
+
+		ImGuiContextHook conflicts;
+		conflicts.Type = ImGuiContextHookType_EndFramePre;
+		conflicts.Callback = HearConflicts;
+		conflicts.UserData = &m_conflicts;
+		ImGui::AddContextHook(m_context, &conflicts);
 
 		ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
 		platform.Platform_ClipboardUserData = &m_clipboard;
@@ -49,7 +88,29 @@ namespace Loom::Testing
 
 	Headless::~Headless()
 	{
+		for (const std::string& conflict : m_conflicts)
+			FAIL_CHECK(conflict);
+
 		ImGui::DestroyContext(m_context);
+	};
+
+	void Headless::HearConflicts(
+		ImGuiContext* const context,
+		ImGuiContextHook* const hook)
+	{
+		if (context->HoveredIdPreviousFrame == 0 || context->HoveredIdPreviousFrameItemCount <= 1)
+			return;
+
+		const ImGuiWindow* const window = context->HoveredWindow;
+		std::vector<std::string>& conflicts = *(std::vector<std::string>*)hook->UserData;
+
+		conflicts.push_back(std::to_string(context->HoveredIdPreviousFrameItemCount) + " visible items with ID 0x" + Hex(context->HoveredIdPreviousFrame)
+			+ " in window " + (window != nullptr ? window->Name : "(none)"));
+	};
+
+	std::vector<std::string> Headless::TakeConflicts() const
+	{
+		return std::exchange(m_conflicts, { });
 	};
 
 	ImGuiContext* Headless::Context() const
@@ -184,5 +245,37 @@ namespace Loom::Testing
 		ImGui::SetCurrentContext(m_context);
 		ImGui::GetIO().AddMousePosEvent(m_display.x - step, step);
 		Press(ImGuiMouseButton_Left, frame);
+	};
+
+	void Headless::HoverEach(const Draw& frame) const
+	{
+		ImGui::SetCurrentContext(m_context);
+
+		ItemRects listener;
+		ImGuiItemListener* const previous = (ImGuiItemListener*)m_context->TestEngine;
+		const bool hooked = m_context->TestEngineHookItems;
+		m_context->TestEngine = &listener;
+		m_context->TestEngineHookItems = true;
+		frame();
+		m_context->TestEngineHookItems = hooked;
+		m_context->TestEngine = previous;
+
+		ImGuiIO& io = ImGui::GetIO();
+
+		for (const ImRect& rect : listener.rects)
+		{
+			const ImVec2 centre = rect.GetCenter();
+
+			if (centre.x < 0
+				|| centre.y < 0
+				|| centre.x >= m_display.x
+				|| centre.y >= m_display.y)
+				continue;
+
+			io.AddMousePosEvent(centre.x, centre.y);
+
+			for (int pass = 0; pass < frames_per_hover; ++pass)
+				frame();
+		};
 	};
 };

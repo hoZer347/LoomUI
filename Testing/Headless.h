@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 
 namespace Loom::Testing
@@ -18,6 +19,10 @@ namespace Loom::Testing
 	*   full-display window with no title bar
 	* - Find, Click, Type, Enter and Leave drive the mouse and keyboard
 	*   through that callback, one frame per event, the way a user would
+	* - Hears every ID conflict ImGui counts on a hovered item, the one its
+	*   ConfigDebugHighlightIdConflicts warning shows, and fails the test that
+	*   owns it when it ends with any; HoverEach hovers every item in turn so
+	*   a view's conflicts all come out
 	*/
 	struct Headless final
 	{
@@ -84,10 +89,19 @@ namespace Loom::Testing
 		void Leave(
 			float step,
 			const Draw& frame) const;
+		void HoverEach(const Draw& frame) const;
+
+		// One line per frame in which ImGui counted several items under the hovered ID, handed over so the end of the test does not fail on them.
+		std::vector<std::string> TakeConflicts() const;
 
 	private:
+		static void HearConflicts(
+			ImGuiContext* context,
+			ImGuiContextHook* hook);
+
 		ImGuiContext* const m_context;
 		const ImVec2 m_display;
 		mutable std::string m_clipboard;
+		mutable std::vector<std::string> m_conflicts;
 	};
 };

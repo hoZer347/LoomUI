@@ -134,6 +134,8 @@ namespace
 
 		ImGuiMouseCursor Cursor() const { return m_screen.Context()->MouseCursor; };
 		std::string& Clipboard() const { return m_screen.Clipboard(); };
+		void HoverEach() { m_screen.HoverEach([this]() { Frame(); }); };
+		std::vector<std::string> TakeConflicts() const { return m_screen.TakeConflicts(); };
 
 		TextSelection selection;
 		std::map<std::string, ImRect> rects;
@@ -402,8 +404,10 @@ namespace
 		};
 
 		void Copy() { m_selection.Copy(); };
+		void HoverEach() { m_screen.HoverEach([this]() { Frame(); }); };
 
 		std::string& Clipboard() const { return m_screen.Clipboard(); };
+		std::vector<std::string> TakeConflicts() const { return m_screen.TakeConflicts(); };
 		const std::string& Selected() const { return m_selection.Selected(); };
 		float Line() const { return m_line; };
 		ImGuiMouseCursor Cursor() const { return m_cursor; };
@@ -722,6 +726,27 @@ TEST_SUITE("TextSelection")
 
 TEST_SUITE("TranscriptView")
 {
+	TEST_CASE("hovering each piece, button and child of a selection counts each item under its ID once")
+	{
+		Screen screen;
+
+		screen.HoverEach();
+
+		CHECK(screen.TakeConflicts().empty());
+	};
+
+	TEST_CASE("hovering a Markdown piece, its code block's lines and copy button included, counts it under its ID once")
+	{
+		MarkdownScreen screen(fenced_markdown, true);
+		const float line = screen.Line();
+
+		screen.HoverEach();
+		screen.Hover({ inset, line * first_code_line });
+		screen.Hover({ piece_width - line * half, line * half });
+
+		CHECK(screen.TakeConflicts().empty());
+	};
+
 	TEST_CASE("Ctrl+C copies text selected in a widget row")
 	{
 		Transcript transcript;

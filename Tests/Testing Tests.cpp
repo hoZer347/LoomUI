@@ -37,11 +37,14 @@ namespace
 	constexpr int settle_frames = 3;
 	constexpr size_t input_capacity = 64;
 
-	// Two buttons in a full-display window, counting their presses.
+	// Two buttons in a full-display window, counting their presses; twins share the first one's label.
 	struct Buttons final
 	{
-		explicit Buttons(const Headless& headless) :
-			m_headless(headless)
+		explicit Buttons(
+			const Headless& headless,
+			const bool twins = false) :
+			m_headless(headless),
+			m_twins(twins)
 		{
 			for (int frame = 0; frame < settle_frames; ++frame)
 				Frame();
@@ -54,7 +57,7 @@ namespace
 				if (ImGui::Button(first_label))
 					first++;
 
-				if (ImGui::Button(second_label))
+				if (ImGui::Button(m_twins ? first_label : second_label))
 					second++;
 
 				if (ImGui::IsItemHovered())
@@ -73,6 +76,7 @@ namespace
 
 	private:
 		const Headless& m_headless;
+		const bool m_twins;
 	};
 
 	// A text input in a full-display window that takes the keyboard on its first frame.
@@ -303,6 +307,37 @@ TEST_SUITE("Loom Testing")
 
 		CHECK(ImGui::GetActiveID() == 0);
 		CHECK(input.entered == 0);
+	};
+
+	TEST_CASE("hovering each item finds two buttons drawn under one label as a conflict in their window")
+	{
+		const Headless headless;
+		Buttons buttons(headless, true);
+
+		headless.HoverEach(buttons.Drawer());
+
+		const std::vector<std::string> conflicts = headless.TakeConflicts();
+
+		REQUIRE_FALSE(conflicts.empty());
+		CHECK(conflicts.front().find(window_name) != std::string::npos);
+	};
+
+	TEST_CASE("hovering each of two buttons with their own labels finds no conflict")
+	{
+		const Headless headless;
+		Buttons buttons(headless);
+
+		headless.HoverEach(buttons.Drawer());
+
+		CHECK(headless.TakeConflicts().empty());
+	};
+
+	TEST_CASE("a conflict nobody took fails the test whose headless context saw it" * doctest::should_fail())
+	{
+		const Headless headless;
+		Buttons buttons(headless, true);
+
+		headless.HoverEach(buttons.Drawer());
 	};
 
 	#pragma endregion
