@@ -315,6 +315,14 @@ namespace
 	constexpr const char* strong_markdown = "**bold** words";
 	constexpr ImU32 code_back = IM_COL32(255, 255, 255, 14);
 	constexpr ImU32 strong_text = IM_COL32(255, 255, 255, 255);
+	constexpr const char* fenced_markdown = "```py\nx = 1\n\ty = 2\n```";
+	constexpr const char* fenced_code = "x = 1\n\ty = 2";
+	constexpr float past_edge = 60;
+	constexpr float half = 0.5f;
+	constexpr float first_code_line = 1.5f;
+	constexpr float second_code_line = 2.5f;
+	constexpr float wheel_right = -3;
+	constexpr size_t long_line_length = 400;
 
 	// One piece of text drawn as Markdown, or as plain text to compare against.
 	struct MarkdownScreen final
@@ -348,27 +356,64 @@ namespace
 
 		void DragAcross()
 		{
+			Drag({ inset, inset }, { m_rect.GetWidth() - inset, m_rect.GetHeight() - inset });
+		};
+
+		// Drags between points from the text's top left.
+		void Drag(
+			ImVec2 from,
+			ImVec2 to)
+		{
 			ImGuiIO& io = m_screen.Context()->IO;
 
-			io.AddMousePosEvent(m_rect.Min.x + inset, m_rect.Min.y + inset);
+			io.AddMousePosEvent(m_rect.Min.x + from.x, m_rect.Min.y + from.y);
 			Frame();
 			io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
 			Frame();
-			io.AddMousePosEvent(m_rect.Max.x - inset, m_rect.Max.y - inset);
+			io.AddMousePosEvent(m_rect.Min.x + to.x, m_rect.Min.y + to.y);
 			Frame();
 			io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+			Frame();
+		};
+
+		void Click(ImVec2 at) { Drag(at, at); };
+
+		void Hover(ImVec2 at)
+		{
+			m_screen.Context()->IO.AddMousePosEvent(m_rect.Min.x + at.x, m_rect.Min.y + at.y);
+			Frame();
+			Frame();
+		};
+
+		// Turns the wheel with shift held over a point from the text's top left.
+		void ShiftWheel(
+			ImVec2 at,
+			float notches)
+		{
+			ImGuiIO& io = m_screen.Context()->IO;
+
+			io.AddMousePosEvent(m_rect.Min.x + at.x, m_rect.Min.y + at.y);
+			Frame();
+			io.AddKeyEvent(ImGuiMod_Shift, true);
+			io.AddMouseWheelEvent(0, notches);
+			Frame();
+			io.AddKeyEvent(ImGuiMod_Shift, false);
 			Frame();
 		};
 
 		void Copy() { m_selection.Copy(); };
 
 		std::string& Clipboard() const { return m_screen.Clipboard(); };
+		const std::string& Selected() const { return m_selection.Selected(); };
+		float Line() const { return m_line; };
+		ImGuiMouseCursor Cursor() const { return m_cursor; };
 
 	private:
 		void Frame()
 		{
 			m_screen.Window(markdown_window, [this]()
 			{
+				m_line = ImGui::GetTextLineHeight();
 				m_selection.Begin();
 
 				if (m_markdown)
@@ -377,6 +422,7 @@ namespace
 
 				m_rect = { ImGui::GetItemRectMin(), ImGui::GetItemRectMax() };
 				m_selection.End();
+				m_cursor = ImGui::GetMouseCursor();
 			});
 		};
 
@@ -385,6 +431,8 @@ namespace
 		const bool m_markdown;
 		TextSelection m_selection;
 		ImRect m_rect{ };
+		float m_line = 0;
+		ImGuiMouseCursor m_cursor = ImGuiMouseCursor_Arrow;
 	};
 };
 
@@ -609,6 +657,66 @@ TEST_SUITE("TextSelection")
 
 		CHECK(screen.Clipboard().find("bold") != std::string::npos);
 		CHECK(screen.Clipboard().find("words") != std::string::npos);
+	};
+
+	TEST_CASE("a code block's copy button copies its code as written and starts no selection")
+	{
+		MarkdownScreen screen(fenced_markdown, true);
+		const float line = screen.Line();
+
+		screen.Click({ piece_width - line * half, line * half });
+
+		CHECK(screen.Clipboard() == fenced_code);
+		CHECK(screen.Selected().empty());
+	};
+
+	TEST_CASE("a code block's copy button shows a hand, and its lines a text cursor")
+	{
+		MarkdownScreen screen(fenced_markdown, true);
+		const float line = screen.Line();
+
+		screen.Hover({ piece_width - line * half, line * half });
+
+		CHECK(screen.Cursor() == ImGuiMouseCursor_Hand);
+
+		screen.Hover({ inset, line * first_code_line });
+
+		CHECK(screen.Cursor() == ImGuiMouseCursor_TextInput);
+	};
+
+	TEST_CASE("a drag in a code block from left of its lines to past their right copies them exactly")
+	{
+		MarkdownScreen screen(fenced_markdown, true);
+		const float line = screen.Line();
+
+		screen.Drag({ inset, line * first_code_line }, { piece_width + past_edge, line * second_code_line });
+		screen.Copy();
+
+		CHECK(screen.Clipboard() == fenced_code);
+	};
+
+	TEST_CASE("shift and the wheel over a long code line scroll it, and a drag then starts where it shows")
+	{
+		std::string words;
+
+		for (size_t word = 0; words.size() < long_line_length; word++)
+			words += "w" + std::to_string(word) + " ";
+
+		MarkdownScreen screen("```\n" + words + "\n```", true);
+		const float line = screen.Line();
+		const ImVec2 left = { inset, line * first_code_line };
+		const ImVec2 right = { piece_width - inset, line * first_code_line };
+
+		screen.Drag(left, right);
+
+		CHECK(words.find(screen.Selected()) == 0);
+
+		screen.ShiftWheel(right, wheel_right);
+		screen.Drag(left, right);
+
+		CHECK(screen.Selected().size() > 1);
+		CHECK(words.find(screen.Selected()) > 0);
+		CHECK(words.find(screen.Selected()) != std::string::npos);
 	};
 };
 

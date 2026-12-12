@@ -241,33 +241,147 @@ TEST_SUITE("LayOut")
 		CHECK(PieceOf(laid, "b").y >= rules[0].y + line);
 	};
 
-	TEST_CASE("code keeps its spaces, takes a line for an empty one, and sits on one back")
+	TEST_CASE("code sits in a frame under a header with a copy button, keeps its spaces and takes a line for an empty one")
 	{
 		const Laid laid = Lay("```\n  a\n\nb\n```", wide);
-		const std::vector<Ornament> backs = OrnamentsOf(laid, OrnamentKind::CodeBack);
+
+		REQUIRE(laid.layout.frames.size() == 1);
+
+		const CodeFrame& frame = laid.layout.frames[0];
 
 		CHECK(Slices(laid) == std::vector<std::string>{ "  a", "b" });
-		CHECK(laid.layout.pieces[0].x == 0);
-		CHECK(laid.layout.pieces[1].y == line * 2);
-		CHECK(laid.layout.pieces[0].marks == Mark::fence);
-		REQUIRE(backs.size() == 1);
-		CHECK(backs[0].x == 0);
-		CHECK(backs[0].y <= 0);
-		CHECK(backs[0].width == wide);
-		CHECK(backs[0].y + backs[0].height >= line * 3);
+		CHECK(frame.block == 0);
+		CHECK(frame.header == Box{ 0, 0, wide, line });
+		CHECK(frame.copy == Box{ wide - line, 0, line, line });
+		CHECK(frame.body.x > 0);
+		CHECK(frame.body.y == line);
+		CHECK(frame.body.x * 2 + frame.body.width == wide);
+		CHECK(frame.body.height == line * 3);
+		CHECK(frame.bar == Box{ });
+		CHECK(frame.outer.y == 0);
+		CHECK(frame.outer.width == wide);
+		CHECK(frame.outer.y + frame.outer.height > frame.body.y + frame.body.height);
+		CHECK(laid.layout.height >= frame.outer.y + frame.outer.height);
+
+		for (const Piece& piece : laid.layout.pieces)
+		{
+			CHECK(piece.frame == 1);
+			CHECK(piece.marks == Mark::fence);
+			CHECK(piece.x == frame.body.x);
+		};
+
+		CHECK(laid.layout.pieces[0].y == line);
+		CHECK(laid.layout.pieces[1].y == line * 3);
 	};
 
-	TEST_CASE("a code line wider than the width wraps by letter")
+	TEST_CASE("a code line wider than its frame does not wrap, and the frame gets a bar under it")
 	{
-		CHECK(Slices(Lay("```\nab cdefghij\n```", letter * 4)) == std::vector<std::string>{ "ab c", "defg", "hij" });
+		const Laid laid = Lay("```\nab cdefghij\n```", letter * 4);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "ab cdefghij" });
+		CHECK(frame.content == Width("ab cdefghij"));
+		CHECK(frame.MaxScroll() == frame.content - frame.body.width);
+		CHECK(frame.bar.x == frame.body.x);
+		CHECK(frame.bar.y == frame.body.y + frame.body.height);
+		CHECK(frame.bar.width == frame.body.width);
+		CHECK(frame.bar.height > 0);
+		CHECK(frame.outer.y + frame.outer.height >= frame.bar.y + frame.bar.height);
 	};
 
-	TEST_CASE("an unclosed fence still lays out as code")
+	TEST_CASE("a frame's thumb runs inside its bar, from the start unscrolled to the end scrolled fully, and back to its scroll")
+	{
+		const Laid laid = Lay("```\nabcdefghijklmnopqrstuvwxyz\n```", letter * 10);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+		const Box start = frame.Thumb(0);
+		const Box end = frame.Thumb(frame.MaxScroll());
+		const Box half = frame.Thumb(frame.MaxScroll() / 2);
+
+		CHECK(start.x > frame.bar.x);
+		CHECK(start.width > 0);
+		CHECK(start.width < frame.bar.width);
+		CHECK(end.x + end.width < frame.bar.x + frame.bar.width);
+		CHECK(end.x > start.x);
+		CHECK(half.x == doctest::Approx((start.x + end.x) / 2));
+		CHECK(frame.Thumb(-letter) == start);
+		CHECK(frame.Thumb(frame.MaxScroll() * 2) == end);
+		CHECK(frame.ScrollAt(half.x) == doctest::Approx(frame.MaxScroll() / 2));
+		CHECK(frame.ScrollAt(frame.bar.x - letter * 100) == 0);
+		CHECK(frame.ScrollAt(frame.bar.x + letter * 100) == frame.MaxScroll());
+	};
+
+	TEST_CASE("a frame's scroll is read by its number, zero for none or one not given")
+	{
+		const std::vector<float> scrolls{ 1, 2 };
+
+		CHECK(ScrollOf(scrolls, 0) == 0);
+		CHECK(ScrollOf(scrolls, 1) == 1);
+		CHECK(ScrollOf(scrolls, 2) == 2);
+		CHECK(ScrollOf(scrolls, 3) == 0);
+		CHECK(ScrollOf({ }, 1) == 0);
+	};
+
+	TEST_CASE("a fence's language colours its pieces by token")
+	{
+		const Laid laid = Lay("```cpp\nint x = 1; // n\n```", wide);
+
+		CHECK(StringOf(laid.document, laid.layout.frames.at(0).language) == "cpp");
+		CHECK(PieceOf(laid, "int").token == Loom::CodeSyntax::Token::Type);
+		CHECK(PieceOf(laid, "1").token == Loom::CodeSyntax::Token::Number);
+		CHECK(PieceOf(laid, "// n").token == Loom::CodeSyntax::Token::Comment);
+
+		for (size_t index = 1; index < laid.layout.pieces.size(); index++)
+			CHECK(laid.layout.pieces[index].x > laid.layout.pieces[index - 1].x);
+	};
+
+	TEST_CASE("a fence with no language is one plain piece a line")
+	{
+		const Laid laid = Lay("```\nint x = 1;\n```", wide);
+
+		CHECK(Slices(laid) == std::vector<std::string>{ "int x = 1;" });
+		CHECK(laid.layout.pieces[0].token == Loom::CodeSyntax::Token::Plain);
+	};
+
+	TEST_CASE("an unclosed fence still lays out as a frame, an empty one a line tall")
 	{
 		const Laid laid = Lay("```\nx", wide);
+		const Laid empty = Lay("```", wide);
 
-		CHECK(OrnamentsOf(laid, OrnamentKind::CodeBack).size() == 1);
+		CHECK(laid.layout.frames.size() == 1);
 		CHECK(Slices(laid) == std::vector<std::string>{ "x" });
+		REQUIRE(empty.layout.frames.size() == 1);
+		CHECK(empty.layout.pieces.empty());
+		CHECK(empty.layout.frames[0].body.height == line);
+	};
+
+	TEST_CASE("code is measured by the code measure, prose by the other")
+	{
+		constexpr float code_scale = 2;
+		const std::string text = "ab\n\n```\nab\n```";
+		Laid laid{ text, Parse(text) };
+		const Measure codeWidth = [](std::string_view shown) { return Width(shown) * code_scale; };
+
+		laid.layout = LayOut(laid.text, laid.document, wide, line, indent, Width, { }, codeWidth);
+
+		CHECK(laid.layout.frames.at(0).content == Width("ab") * code_scale);
+		CHECK(OffsetAt(laid.layout, laid.document, laid.text, laid.layout.frames[0].body.x + letter * 3 + 1, laid.layout.frames[0].body.y + line / 2, line, Width, codeWidth) == text.find("ab\n```") + 2);
+		CHECK(OffsetAt(laid.layout, laid.document, laid.text, letter + 1, line / 2, line, Width, codeWidth) == 1);
+	};
+
+	TEST_CASE("frames after a block that grows are laid out again")
+	{
+		const std::string before = "a\n\n```\nx\n```";
+		const std::string after = before + "\n\n```py\nyy\n```";
+
+		Laid extended = Lay(before, wide);
+		const Document grown = Parse(after);
+
+		Extend(extended.layout, after, grown, 1, wide, line, indent, Width);
+
+		const Laid fresh = Lay(after, wide);
+
+		CHECK(extended.layout.frames == fresh.layout.frames);
+		CHECK(extended.layout.pieces == fresh.layout.pieces);
 	};
 
 	TEST_CASE("pieces and ornaments stay in order of y, inside the width")
@@ -589,6 +703,7 @@ TEST_SUITE("LayOut")
 
 		CHECK(extended.layout.pieces == fresh.layout.pieces);
 		CHECK(extended.layout.ornaments == fresh.layout.ornaments);
+		CHECK(extended.layout.frames == fresh.layout.frames);
 		CHECK(extended.layout.height == fresh.layout.height);
 		CHECK(extended.layout.starts.size() == fresh.layout.starts.size());
 	};
@@ -613,6 +728,7 @@ TEST_SUITE("LayOut")
 			CAPTURE(prefix);
 			CHECK(streamed.layout.pieces == fresh.layout.pieces);
 			CHECK(streamed.layout.ornaments == fresh.layout.ornaments);
+			CHECK(streamed.layout.frames == fresh.layout.frames);
 			CHECK(streamed.layout.height == fresh.layout.height);
 		};
 	};
@@ -638,6 +754,7 @@ TEST_SUITE("LayOut")
 
 			CHECK(extended.pieces == laid.layout.pieces);
 			CHECK(extended.ornaments == laid.layout.ornaments);
+			CHECK(extended.frames == laid.layout.frames);
 			CHECK(extended.starts.size() == laid.layout.starts.size());
 			CHECK(extended.height == laid.layout.height);
 		};
@@ -685,6 +802,65 @@ TEST_SUITE("OffsetAt")
 		const Laid laid = Lay("a **b** c", wide);
 
 		CHECK(OffsetIn(laid, letter * 3, line / 2) == laid.text.find(" c"));
+	};
+
+	TEST_CASE("a point left of a lower line lands on that line's start, not the text's")
+	{
+		CHECK(OffsetIn(Lay(text, narrow), -letter, line * 1.5f) == text.find("ccc"));
+	};
+
+	TEST_CASE("a point between blocks lands on the nearer line")
+	{
+		const Laid laid = Lay("aaa\n\nbbb", wide);
+		const float bottom = PieceOf(laid, "aaa").y + line;
+		const float top = PieceOf(laid, "bbb").y;
+
+		CHECK(OffsetIn(laid, letter * 1.2f, bottom + (top - bottom) / 4) == 1);
+		CHECK(OffsetIn(laid, letter * 1.2f, top - (top - bottom) / 4) == laid.text.find("bbb") + 1);
+	};
+
+	TEST_CASE("a point in a table cell beside a taller one lands in its own cell")
+	{
+		const Laid laid = Lay("| a b c | d |\n|---|---|\n| e | f |", letter * 8);
+		const Piece& d = PieceOf(laid, "d");
+
+		CHECK(OffsetIn(laid, d.x + letter * 0.8f, d.y + line / 2) == laid.text.find("d") + 1);
+	};
+
+	TEST_CASE("a point in a scrolled frame lands on the letter shown under it")
+	{
+		const Laid laid = Lay("```\nabcdefghij\n```", letter * 6);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+		const size_t first = laid.text.find('a');
+		const float onLine = frame.body.y + line / 2;
+		const std::vector<float> scrolls{ letter * 3 };
+
+		CHECK(OffsetAt(laid.layout, laid.document, laid.text, frame.body.x + letter + 1, onLine, line, Width, { }, scrolls) == first + 4);
+		CHECK(OffsetIn(laid, frame.body.x + letter + 1, onLine) == first + 1);
+	};
+
+	TEST_CASE("a point past a frame's edge lands on the letter at that edge")
+	{
+		const Laid laid = Lay("```\nabcdefghij\n```", letter * 6);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+		const size_t first = laid.text.find('a');
+		const float onLine = frame.body.y + line / 2;
+		const std::vector<float> scrolls{ letter * 3 };
+		const size_t shownLetters = (size_t)(frame.body.width / letter + 0.5f);
+
+		CHECK(OffsetAt(laid.layout, laid.document, laid.text, -letter * 10, onLine, line, Width, { }, scrolls) == first + 3);
+		CHECK(OffsetAt(laid.layout, laid.document, laid.text, letter * 100, onLine, line, Width, { }, scrolls) == first + 3 + shownLetters);
+		CHECK(OffsetIn(laid, letter * 100, onLine) == first + shownLetters);
+	};
+
+	TEST_CASE("a point anywhere on a frame's header lands on the start of its code")
+	{
+		const Laid laid = Lay("a\n\n```\nbc\n```", wide);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+		const size_t start = laid.text.find("bc");
+
+		CHECK(OffsetIn(laid, frame.body.x + letter + 1, frame.header.y + frame.header.height - 1) == start);
+		CHECK(OffsetIn(laid, frame.header.x + frame.header.width - 1, frame.header.y) == start);
 	};
 
 	TEST_CASE("nothing laid out is offset zero")
@@ -737,13 +913,30 @@ TEST_SUITE("OnText")
 		CHECK(OnTextIn(laid, indent + letter, first_line));
 	};
 
-	TEST_CASE("a point on a rule or a code back's margin is not on text")
+	TEST_CASE("a point on a rule, a frame's header or a frame's margin is not on text")
 	{
 		const Laid laid = Lay("a\n\n---\n\n```\nb\n```", wide);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+		const float onB = PieceOf(laid, "b").y + line / 2;
 
 		CHECK_FALSE(OnTextIn(laid, letter, OrnamentsOf(laid, OrnamentKind::Rule).at(0).y + line / 2));
-		CHECK_FALSE(OnTextIn(laid, letter * 5, PieceOf(laid, "b").y + line / 2));
-		CHECK(OnTextIn(laid, letter / 2, PieceOf(laid, "b").y + line / 2));
+		CHECK_FALSE(OnTextIn(laid, frame.body.x + letter * 5, onB));
+		CHECK_FALSE(OnTextIn(laid, frame.body.x / 2, onB));
+		CHECK_FALSE(OnTextIn(laid, frame.copy.x + 1, frame.header.y + 1));
+		CHECK_FALSE(OnTextIn(laid, frame.header.x + 1, frame.header.y + 1));
+		CHECK(OnTextIn(laid, frame.body.x + letter / 2, onB));
+	};
+
+	TEST_CASE("code scrolled out of its frame is not on text, and code scrolled into it is")
+	{
+		const Laid laid = Lay("```\nabcdefghij\n```", letter * 6);
+		const CodeFrame& frame = laid.layout.frames.at(0);
+		const float onLine = frame.body.y + line / 2;
+		const std::vector<float> scrolls{ letter * 3 };
+
+		CHECK(OnText(laid.layout, laid.document, laid.text, frame.body.x + 1, onLine, line, Width, { }, scrolls));
+		CHECK_FALSE(OnText(laid.layout, laid.document, laid.text, frame.body.x - 1, onLine, line, Width, { }, scrolls));
+		CHECK_FALSE(OnText(laid.layout, laid.document, laid.text, frame.body.x + frame.body.width + 1, onLine, line, Width));
 	};
 
 	TEST_CASE("nothing laid out has no text")

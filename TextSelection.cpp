@@ -96,7 +96,9 @@ namespace Loom
 		cached.lineHeight = ImGui::GetTextLineHeight();
 		cached.text = lead.empty() ? std::string(text) : std::string(lead) + std::string(lead_gap) + std::string(text);
 		cached.document = markdown ? Loom::Markdown::Parse(cached.text) : Loom::Markdown::Lines(cached.text, false);
-		cached.layout = TextLayout::LayOut(cached.text, cached.document, width, cached.lineHeight, markdown ? LayoutPaint::indent_width : 0, measure);
+		cached.layout = TextLayout::LayOut(cached.text, cached.document, width, cached.lineHeight, markdown ? LayoutPaint::indent_width : 0, measure, { },
+			MeasureIn(LayoutPaint::CodeFont(), fontSize));
+		cached.frames.Fit(cached.layout);
 
 		float extent = 0;
 
@@ -114,7 +116,8 @@ namespace Loom
 		ImVec2 origin,
 		ImVec2 point) const
 	{
-		return TextLayout::OffsetAt(cached.layout, cached.document, cached.text, point.x - origin.x, point.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize));
+		return TextLayout::OffsetAt(cached.layout, cached.document, cached.text, point.x - origin.x, point.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize),
+			MeasureIn(LayoutPaint::CodeFont(), cached.fontSize), cached.frames.Scrolls());
 	};
 
 	std::pair<size_t, size_t> TextSelection::SelectedIn(
@@ -228,6 +231,7 @@ namespace Loom
 		ImU32 colour) const
 	{
 		const TextLayout::Measure measure = MeasureIn(cached.font, cached.fontSize);
+		const TextLayout::Measure codeMeasure = MeasureIn(LayoutPaint::CodeFont(), cached.fontSize);
 		const LayoutPaint::Look look{
 			.draw = ImGui::GetWindowDrawList(),
 			.font = cached.font,
@@ -235,8 +239,14 @@ namespace Loom
 			.line = cached.lineHeight,
 			.plain = colour,
 			.highlight = ImGui::GetColorU32(ImGuiCol_TextSelectedBg),
-			.measure = &measure };
+			.measure = &measure,
+			.codeFont = LayoutPaint::CodeFont(),
+			.codeMeasure = &codeMeasure,
+			.scrolls = cached.frames.Scrolls(),
+			.copied = cached.frames.Copied(),
+			.hotCopy = cached.frames.HotCopy() };
 
+		LayoutPaint::Frames(look, cached.layout, cached.document, at);
 		LayoutPaint::Ornaments(look, cached.layout, at, { });
 		LayoutPaint::Pieces(look, cached.layout, cached.document, cached.text, at, selected);
 	};
@@ -257,7 +267,7 @@ namespace Loom
 			return;
 
 		const ImGuiID piece = window->GetID(id);
-		const Cached& cached = Prepare(piece, text, lead, width, markdown);
+		Cached& cached = Prepare(piece, text, lead, width, markdown);
 
 		m_placed.push_back(piece);
 
@@ -272,12 +282,18 @@ namespace Loom
 		if (!ImGui::ItemAdd(bounds, piece))
 			return;
 
-		bool hovered = false;
+		const ImVec2 mouse = ImGui::GetMousePos();
+		const ImVec2 point = { mouse.x - at.x, mouse.y - at.y };
+		bool hovered = ImGui::ItemHoverable(bounds, piece, ImGuiItemFlags_None);
 		bool held = false;
+		const bool onFrames = cached.frames.HandleMouse(cached.layout, cached.document, cached.text, point, hovered);
 
-		if (ImGui::ButtonBehavior(bounds, piece, &hovered, &held, ImGuiButtonFlags_PressedOnClick))
+		if (m_dragging)
+			cached.frames.Follow(cached.layout, point);
+
+		if (!onFrames && ImGui::ButtonBehavior(bounds, piece, &hovered, &held, ImGuiButtonFlags_PressedOnClick))
 		{
-			const size_t offset = OffsetIn(cached, at, ImGui::GetMousePos());
+			const size_t offset = OffsetIn(cached, at, mouse);
 
 			m_anchor = m_focus = { piece, offset };
 			m_selected.clear();
@@ -288,7 +304,8 @@ namespace Loom
 		if (markdown && hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && m_anchor.piece == piece)
 			OpenLinkAt(cached, at);
 
-		if (hovered || held)
+		if ((hovered || held)
+			&& cached.frames.HotCopy() == 0)
 			ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
 
 		ImRect visible = bounds;
@@ -312,7 +329,8 @@ namespace Loom
 		if (OffsetIn(cached, origin, mouse) != m_anchor.offset)
 			return;
 
-		const TextLayout::Piece* const link = TextLayout::LinkAt(cached.layout, cached.document, cached.text, mouse.x - origin.x, mouse.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize));
+		const TextLayout::Piece* const link = TextLayout::LinkAt(cached.layout, cached.document, cached.text, mouse.x - origin.x, mouse.y - origin.y, cached.lineHeight, MeasureIn(cached.font, cached.fontSize),
+			MeasureIn(LayoutPaint::CodeFont(), cached.fontSize), cached.frames.Scrolls());
 
 		if (link != nullptr)
 			Browser::Open(Loom::Markdown::StringOf(cached.document, link->link));

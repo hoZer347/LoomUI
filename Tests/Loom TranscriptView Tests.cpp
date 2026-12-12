@@ -40,7 +40,22 @@ namespace
 	constexpr float row_gap = 10;
 	constexpr float narrow_width = 160;
 	constexpr float inside_bullet = 30;
+	constexpr float inside_code = 40;
+	constexpr float second_line = 2;
+	constexpr float third_line = 3.5f;
 	constexpr std::string_view tooltip_prefix = "##Tooltip";
+	constexpr std::string_view fenced_row = "```cpp\nint a = 1;\n\n\tif (a) a++;\n```";
+	constexpr std::string_view intro = "Intro words";
+	constexpr std::string_view fenced_code = "int a = 1;\n\n\tif (a) a++;";
+	constexpr float half = 0.5f;
+	constexpr float past_edge = 60;
+	constexpr float first_code_line = 1.5f;
+	constexpr float last_code_line = 3.5f;
+	constexpr float bar_top = 2;
+	constexpr float bar_inset = 3;
+	constexpr float frame_inset = 12;
+	constexpr float wheel_right = -3;
+	constexpr size_t long_line_length = 600;
 
 	struct Item final
 	{
@@ -262,6 +277,23 @@ namespace
 			m_screen.Context()->IO.AddMouseWheelEvent(0, rows);
 			Frames(settle_frames);
 		};
+
+		void ShiftWheel(
+			ImVec2 point,
+			float notches)
+		{
+			ImGuiIO& io = m_screen.Context()->IO;
+
+			Move(point);
+			io.AddKeyEvent(ImGuiMod_Shift, true);
+			io.AddMouseWheelEvent(0, notches);
+			Frame();
+			io.AddKeyEvent(ImGuiMod_Shift, false);
+			Frames(settle_frames);
+		};
+
+		// The width rows are laid out in.
+		float Width() const { return Transcript()->WorkRect.Max.x - Transcript()->DC.CursorStartPos.x; };
 
 		void AddRows(int count)
 		{
@@ -1070,6 +1102,141 @@ TEST_SUITE("Loom TranscriptView")
 
 		CHECK(TranscriptView::FigureSize(entry, roomy).y < tall_height);
 		CHECK(TranscriptView::FigureSize(entry, roomy).x < small_width);
+	};
+
+	#pragma endregion
+
+	#pragma region Code
+
+	TEST_CASE("a drag across a tab-indented code line copies it with its tab, and part of it copies just that part")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "```\n\tint b = 2;\n```");
+		view.Frames(settle_frames);
+		const float middle = view.Line() * first_code_line;
+
+		view.DragFrom(view.At({ 1, middle }), view.At({ display.x, middle }));
+		view.Copy();
+
+		CHECK(view.Clipboard() == "\tint b = 2;");
+
+		view.DragFrom(view.At({ inside_code, middle }), view.At({ display.x, middle }));
+		view.Copy();
+
+		CHECK(view.Clipboard().ends_with("= 2;"));
+		CHECK(view.Clipboard().size() < std::string_view("int b = 2;").size());
+	};
+
+	TEST_CASE("a drag that leaves the text on the left ends on the line it reached, not the start of the row")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, "first line\n\nsecond line\n\nthird line");
+		view.Frames(settle_frames);
+		const float line = view.Line();
+
+		view.DragFrom(view.At({ inside_code, line * third_line }), view.At({ -inside_code, line * second_line }));
+		view.Copy();
+
+		CHECK(view.Clipboard().starts_with("second line\n\nth"));
+	};
+
+	TEST_CASE("a code block's copy button copies its code as written and leaves the selection as it was")
+	{
+		View view;
+		view.rows.Add(Kind::Plain, "kept");
+		view.rows.Add(Kind::Markdown, std::string(fenced_row));
+		view.Frames(settle_frames);
+		const float line = view.Line();
+		const float top = line + row_gap;
+
+		view.DragFrom(view.At({ 0, line * half }), view.At({ display.x, line * half }));
+		view.ClickAt(view.At({ view.Width() - line * half, top + line * half }));
+
+		CHECK(view.Clipboard() == fenced_code);
+
+		view.Copy();
+
+		CHECK(view.Clipboard() == "kept");
+	};
+
+	TEST_CASE("a drag in a code block from left of its lines to past their right copies them exactly")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, std::string(fenced_row));
+		view.Frames(settle_frames);
+		const float line = view.Line();
+
+		view.DragFrom(view.At({ 0, line * first_code_line }), view.At({ view.Width() + past_edge, line * last_code_line }));
+		view.Copy();
+
+		CHECK(view.Clipboard() == fenced_code);
+	};
+
+	TEST_CASE("a drag from a code block's header starts at its first line, not the start of the row")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, std::string(fenced_row));
+		view.Frames(settle_frames);
+		const float line = view.Line();
+
+		view.DragFrom(view.At({ line, line * half }), view.At({ view.Width() + past_edge, line * last_code_line }));
+		view.Copy();
+
+		CHECK(view.Clipboard() == fenced_code);
+	};
+
+	TEST_CASE("a drag from prose into a code block copies both")
+	{
+		View view;
+		view.rows.Add(Kind::Markdown, std::string(intro) + "\n\n" + std::string(fenced_row));
+		view.Frames(settle_frames);
+		const float line = view.Line();
+
+		view.DragFrom(view.At({ 0, line * half }), view.Corner());
+		view.Copy();
+
+		CHECK(view.Clipboard().starts_with(intro));
+		CHECK(view.Clipboard().find(fenced_code) != std::string::npos);
+	};
+
+	TEST_CASE("shift and the wheel over a long code line scroll it, and its bar drags it to the end")
+	{
+		std::string words = "w0";
+
+		for (size_t word = 1; words.size() < long_line_length; word++)
+			words += " w" + std::to_string(word);
+
+		View view;
+		view.rows.Add(Kind::Markdown, "```\n" + words + "\n```");
+		view.Frames(settle_frames);
+		const float line = view.Line();
+		const ImVec2 left = view.At({ 0, line * first_code_line });
+		const ImVec2 right = view.At({ view.Width() - frame_inset, line * first_code_line });
+
+		view.DragFrom(left, right);
+		view.Copy();
+
+		CHECK(words.find(view.Clipboard()) == 0);
+
+		view.ShiftWheel(right, wheel_right);
+		view.DragFrom(left, right);
+		view.Copy();
+
+		const size_t scrolled = words.find(view.Clipboard());
+
+		CHECK(view.Clipboard().size() > 1);
+		CHECK(scrolled > 0);
+		CHECK(scrolled != std::string::npos);
+
+		view.ClickAt(view.At({ view.Width() - frame_inset, line * bar_top + bar_inset }));
+		view.DragFrom(left, view.At({ view.Width() + past_edge, line * first_code_line }));
+		view.Copy();
+
+		const size_t end = words.find(view.Clipboard());
+
+		CHECK(end > scrolled);
+		CHECK(end != std::string::npos);
+		CHECK(end + view.Clipboard().size() == words.size());
 	};
 
 	#pragma endregion

@@ -424,6 +424,84 @@ TEST_SUITE("Loom Markdown")
 		CHECK(document.blocks[0].runs.empty());
 	};
 
+	TEST_CASE("a tab-indented code line is its own source, tabs included, not text shown in its place")
+	{
+		const std::string text = "```\n\tx\n  \ty\n\t\n```";
+		const Document document = Parse(text);
+
+		REQUIRE(document.blocks.size() == 1);
+		REQUIRE(document.blocks[0].runs.size() == 3);
+
+		for (const Run& run : document.blocks[0].runs)
+			CHECK(run.shown == 0);
+
+		CHECK(CodeLines(document, text, document.blocks[0]) == std::vector<std::string>{ "\tx", "  \ty", "\t" });
+	};
+
+	TEST_CASE("a blank code line sits on its own line of the source")
+	{
+		const std::string text = "x\n\n```\n\na\n\n\nb\n```";
+		const Document document = Parse(text);
+
+		REQUIRE(document.blocks.size() == 2);
+
+		const std::vector<Run>& runs = document.blocks[1].runs;
+		std::vector<size_t> begins;
+
+		for (const Run& run : runs)
+			begins.push_back(run.begin);
+
+		CHECK(begins == std::vector<size_t>{ text.find("\n\na") + 1, text.find("a"), text.find("\n\n\nb") + 1, text.find("\n\nb") + 1, text.find("b") });
+	};
+
+	TEST_CASE("a code block keeps the language after its fence, and none without one")
+	{
+		const Document tagged = Parse("```c++ title\nx\n```\n\n~~~\ny\n~~~\n\n    z");
+
+		REQUIRE(tagged.blocks.size() == 3);
+		CHECK(StringOf(tagged, tagged.blocks[0].language) == "c++");
+		CHECK(tagged.blocks[1].language == 0);
+		CHECK(tagged.blocks[2].language == 0);
+	};
+
+	TEST_CASE("a code block's code is its lines joined by newlines, tabs and blank lines kept, with no fence or trailing newline")
+	{
+		const std::string text = "x\n\n```cpp\n\tint a;\n\n  b  \n```\n";
+		const Document document = Parse(text);
+
+		REQUIRE(document.blocks.size() == 2);
+		CHECK(CodeOf(document, text, document.blocks[1]) == "\tint a;\n\n  b  ");
+	};
+
+	TEST_CASE("code from a source with CRLF line ends has no carriage returns")
+	{
+		const std::string text = "```\r\na\r\n\tb\r\n```\r\n";
+		const Document document = Parse(text);
+
+		REQUIRE(document.blocks.size() == 1);
+		CHECK(CodeOf(document, text, document.blocks[0]) == "a\n\tb");
+	};
+
+	TEST_CASE("an unclosed fence's code is what has streamed in, and a fence just opened has none")
+	{
+		const std::string text = "```py\nprint(1)\nx = ";
+		const Document open = Parse("```py\n");
+		const Document document = Parse(text);
+
+		CHECK(CodeOf(document, text, document.blocks.at(0)) == "print(1)\nx = ");
+		CHECK(CodeOf(open, "```py\n", open.blocks.at(0)).empty());
+	};
+
+	TEST_CASE("code in a list item drops the item's indent")
+	{
+		const std::string text = "- item\n\n  ```\n  a\n    b\n  ```";
+		const Document document = Parse(text);
+		const auto code = std::ranges::find(document.blocks, BlockKind::Code, &Block::kind);
+
+		REQUIRE(code != document.blocks.end());
+		CHECK(CodeOf(document, text, *code) == "a\n  b");
+	};
+
 	TEST_CASE("four spaces in make an indented code block")
 	{
 		const std::string text = "    x = 1\n    y";

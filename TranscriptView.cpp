@@ -94,6 +94,7 @@ namespace Loom
 	{
 		m_laid.clear();
 		m_anchor = m_focus = { };
+		m_framed = SIZE_MAX;
 		m_widgetText.Clear();
 		m_stick = true;
 	};
@@ -114,6 +115,7 @@ namespace Loom
 	{
 		const float line = ImGui::GetTextLineHeightWithSpacing();
 		const Measure measure = ChatInput::FontMeasure();
+		const Measure codeMeasure = LayoutPaint::CodeMeasure();
 
 		m_laid.resize(m_source->Count());
 
@@ -168,8 +170,9 @@ namespace Loom
 					};
 
 					laid.detail = row.open
-						? LayOut(row.detail, laid.detailDocument, width - LayoutPaint::indent_width, line, LayoutPaint::indent_width, measure)
+						? LayOut(row.detail, laid.detailDocument, width - LayoutPaint::indent_width, line, LayoutPaint::indent_width, measure, { }, codeMeasure)
 						: Layout{ };
+					laid.detailFrames.Fit(laid.detail);
 					laid.height = row.hidden
 						? 0
 						: line + laid.detail.height + (row.open ? ImagesHeight(ImagesOf(row), width - LayoutPaint::indent_width) : 0);
@@ -195,7 +198,7 @@ namespace Loom
 							laid.parsedRevision = row.revision;
 						};
 
-						Extend(laid.body, row.text, laid.bodyDocument, same, bodyWidth, line, LayoutPaint::indent_width, measure, figureHeight);
+						Extend(laid.body, row.text, laid.bodyDocument, same, bodyWidth, line, LayoutPaint::indent_width, measure, figureHeight, codeMeasure);
 					}
 					else
 					{
@@ -205,9 +208,10 @@ namespace Loom
 							laid.parsedRevision = row.revision;
 						};
 
-						laid.body = LayOut(row.text, laid.bodyDocument, bodyWidth, line, LayoutPaint::indent_width, measure);
+						laid.body = LayOut(row.text, laid.bodyDocument, bodyWidth, line, LayoutPaint::indent_width, measure, { }, codeMeasure);
 					};
 
+					laid.bodyFrames.Fit(laid.body);
 					laid.height = row.hidden ? 0 : laid.body.height + ImagesHeight(ImagesOf(row), bodyWidth) + offset.y * 2;
 				};
 			};
@@ -351,13 +355,13 @@ namespace Loom
 			const ImVec2 origin = DetailOrigin();
 
 			return { index, Part::Detail, OffsetAt(laid.detail, laid.detailDocument, row.detail,
-				point.x - origin.x, point.y - laid.top - origin.y, line, ChatInput::FontMeasure()) };
+				point.x - origin.x, point.y - laid.top - origin.y, line, ChatInput::FontMeasure(), LayoutPaint::CodeMeasure(), laid.detailFrames.Scrolls()) };
 		};
 
 		const ImVec2 offset = BodyOffset(row);
 
 		return { index, Part::Body, OffsetAt(laid.body, laid.bodyDocument, row.text,
-			point.x - offset.x, point.y - laid.top - offset.y, line, ChatInput::FontMeasure()) };
+			point.x - offset.x, point.y - laid.top - offset.y, line, ChatInput::FontMeasure(), LayoutPaint::CodeMeasure(), laid.bodyFrames.Scrolls()) };
 	};
 
 	bool TranscriptView::TextLink(ImVec2 point, std::string& url) const
@@ -380,7 +384,8 @@ namespace Loom
 		const ImVec2 offset = detail ? DetailOrigin() : BodyOffset(row);
 		const std::string_view text = detail ? row.detail : row.text;
 		const Piece* const piece = TextLayout::LinkAt(detail ? laid.detail : laid.body, detail ? laid.detailDocument : laid.bodyDocument, text,
-			point.x - offset.x, point.y - laid.top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure());
+			point.x - offset.x, point.y - laid.top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure(),
+			LayoutPaint::CodeMeasure(), (detail ? laid.detailFrames : laid.bodyFrames).Scrolls());
 
 		if (piece == nullptr)
 			return false;
@@ -408,13 +413,54 @@ namespace Loom
 		const ImVec2 offset = BodyOffset(row);
 
 		return OnText(m_laid[index].body, m_laid[index].bodyDocument, row.text,
-			point.x - offset.x, point.y - m_laid[index].top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure());
+			point.x - offset.x, point.y - m_laid[index].top - offset.y, ImGui::GetTextLineHeightWithSpacing(), ChatInput::FontMeasure(),
+			LayoutPaint::CodeMeasure(), m_laid[index].bodyFrames.Scrolls());
+	};
+
+	TranscriptView::Shown TranscriptView::ShownOf(size_t index)
+	{
+		if (index >= m_laid.size() || index >= m_source->Count())
+			return { };
+
+		const Row row = m_source->At(index);
+		Laid& laid = m_laid[index];
+
+		if (row.hidden || IsWidget(row) || (IsFolding(row) && !row.open))
+			return { };
+
+		if (IsFolding(row))
+		{
+			const ImVec2 origin = DetailOrigin();
+
+			return { &laid.detail, &laid.detailDocument, row.detail, { origin.x, laid.top + origin.y }, &laid.detailFrames };
+		};
+
+		const ImVec2 offset = BodyOffset(row);
+
+		return { &laid.body, &laid.bodyDocument, row.text, { offset.x, laid.top + offset.y }, &laid.bodyFrames };
+	};
+
+	bool TranscriptView::HandleFrames(ImVec2 point)
+	{
+		const bool hovered = ImGui::IsWindowHovered();
+		const Shown held = ShownOf(m_framed);
+
+		if (hovered && (held.frames == nullptr || !held.frames->Dragging()))
+			m_framed = BlockAt(point.y);
+
+		const Shown shown = ShownOf(m_framed);
+
+		if (shown.frames == nullptr)
+			return false;
+
+		return shown.frames->HandleMouse(*shown.layout, *shown.document, shown.text, { point.x - shown.origin.x, point.y - shown.origin.y }, hovered);
 	};
 
 	void TranscriptView::HandleMouse(ImVec2 origin)
 	{
 		const ImVec2 mouse = ImGui::GetMousePos();
 		const ImVec2 point = { mouse.x - origin.x, mouse.y - origin.y };
+		const bool onFrames = HandleFrames(point);
 
 		if (ImGui::IsWindowHovered())
 		{
@@ -422,7 +468,9 @@ namespace Loom
 
 			const bool onWidget = m_hovered < m_source->Count() && IsWidget(m_source->At(m_hovered));
 
-			if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !onWidget)
+			if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)
+				&& !onWidget
+				&& !onFrames)
 			{
 				m_anchor = m_focus = CaretAt(point);
 				m_selecting = true;
@@ -431,6 +479,11 @@ namespace Loom
 
 		if (m_selecting)
 		{
+			const Shown under = ShownOf(BlockAt(point.y));
+
+			if (under.frames != nullptr)
+				under.frames->Follow(*under.layout, { point.x - under.origin.x, point.y - under.origin.y });
+
 			m_focus = CaretAt(point);
 
 			const float top = ImGui::GetWindowPos().y;
@@ -502,6 +555,8 @@ namespace Loom
 	{
 		const Row row = m_source->At(index);
 		const Measure measure = ChatInput::FontMeasure();
+		const Measure codeMeasure = LayoutPaint::CodeMeasure();
+		const CodeFrames& frames = part == Part::Detail ? m_laid[index].detailFrames : m_laid[index].bodyFrames;
 		const LayoutPaint::Look look{
 			.draw = ImGui::GetWindowDrawList(),
 			.font = ImGui::GetFont(),
@@ -510,8 +565,14 @@ namespace Loom
 			.plain = row.colour,
 			.highlight = selection,
 			.underline = row.link,
-			.measure = &measure };
+			.measure = &measure,
+			.codeFont = LayoutPaint::CodeFont(),
+			.codeMeasure = &codeMeasure,
+			.scrolls = frames.Scrolls(),
+			.copied = frames.Copied(),
+			.hotCopy = index == m_framed ? frames.HotCopy() : 0 };
 
+		LayoutPaint::Frames(look, layout, document, origin);
 		LayoutPaint::Ornaments(look, layout, origin, [this, &row, &document, width](const Ornament& ornament, ImVec2 at)
 		{
 			const std::string file(Markdown::StringOf(document, ornament.text));

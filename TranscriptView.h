@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Browser.h"
+#include "CodeFrames.h"
 #include "ImageCache.h"
 #include "TextLayout.h"
 #include "TextSelection.h"
@@ -128,6 +129,18 @@ namespace Loom
 			uint32_t parsedRevision = UINT32_MAX;
 			Markdown::Document detailDocument;
 			uint32_t linesRevision = UINT32_MAX;
+			CodeFrames bodyFrames;
+			CodeFrames detailFrames;
+		};
+
+		// A row's laid-out text: its body, or an open folding row's detail, from origin in the transcript.
+		struct Shown
+		{
+			const TextLayout::Layout* layout = nullptr;
+			const Markdown::Document* document = nullptr;
+			std::string_view text;
+			ImVec2 origin{ };
+			CodeFrames* frames = nullptr;
 		};
 
 		struct ShownFigure
@@ -146,6 +159,10 @@ namespace Loom
 		float FigureSpace(const std::string& path, float width);
 		float ImagesHeight(const std::vector<std::string>& images, float width);
 		void HandleMouse(ImVec2 origin);
+		// Hands the mouse to the code frames of the row under it, or of the one whose bar is dragged; true when they took a press.
+		bool HandleFrames(ImVec2 point);
+		// The row's laid-out text, with no layout for a widget, hidden or closed folding row.
+		Shown ShownOf(size_t index);
 		size_t BlockAt(float y) const;
 		Caret CaretAt(ImVec2 point) const;
 		bool LinkAt(ImVec2 point, size_t& index) const;
@@ -168,6 +185,8 @@ namespace Loom
 		Caret m_focus{ };
 		bool m_selecting = false;
 		size_t m_hovered = 0;
+		// The row whose code frames have the mouse.
+		size_t m_framed = SIZE_MAX;
 		bool m_stick = true;
 		bool m_widgetResized = false;
 	};

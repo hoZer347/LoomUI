@@ -26,6 +26,8 @@ namespace Loom::Markdown
 		constexpr std::string_view footnote_open = "[^";
 		constexpr std::string_view admonition_open = "[!";
 		constexpr std::string_view replacement = "\xEF\xBF\xBD";
+		constexpr size_t tab_columns = 4;
+		constexpr size_t fence_length = 3;
 		constexpr char mask_letter = 'a';
 		constexpr unsigned parser_flags = MD_DIALECT_GITHUB | MD_FLAG_NOHTML | MD_FLAG_HARD_SOFT_BREAKS;
 		constexpr unsigned char delete_control = 0x7F;
@@ -307,6 +309,8 @@ namespace Loom::Markdown
 			StringRef link = 0;
 			std::vector<Span> spans;
 			uint32_t cursor = 0;
+			// The open code block's fence character, or 0 for none or an indented one.
+			char fenceChar = 0;
 			CodeLine codeLine;
 			bool inHead = false;
 
@@ -419,23 +423,106 @@ namespace Loom::Markdown
 					BeginBlock(BlockKind::Paragraph, 0, Mark::none);
 			};
 
+			size_t ColumnOf(size_t at) const
+			{
+				const size_t newline = at == 0 ? std::string_view::npos : text.rfind('\n', at - 1);
+				size_t column = 0;
+
+				for (size_t place = newline == std::string_view::npos ? 0 : newline + 1; place < at; place++)
+					column = text[place] == '\t' ? (column + tab_columns) / tab_columns * tab_columns : column + 1;
+
+				return column;
+			};
+
+			size_t NextLineEnd(size_t from) const
+			{
+				const size_t newline = text.find('\n', from);
+
+				if (newline == std::string_view::npos)
+					return text.size();
+
+				return std::min(text.find_first_of("\r\n", newline + 1), text.size());
+			};
+
+			// Where the blanks taking indent columns before at start, or npos if they don't add up to it.
+			size_t IndentStart(
+				size_t at,
+				size_t indent) const
+			{
+				const size_t column = ColumnOf(at);
+
+				for (size_t start = at; ; start--)
+				{
+					const size_t reach = column - ColumnOf(start);
+
+					if (reach == indent)
+						return start;
+
+					if (reach > indent
+						|| start == 0
+						|| (text[start - 1] != ' ' && text[start - 1] != '\t'))
+						return std::string_view::npos;
+				};
+			};
+
 			void FlushCodeLine()
 			{
 				Run run;
 				run.marks = Mark::fence;
-				run.begin = codeLine.any ? codeLine.begin : cursor;
-				run.end = codeLine.any ? codeLine.end : cursor;
+				run.begin = codeLine.any ? codeLine.begin : (uint32_t)NextLineEnd(cursor);
+				run.end = codeLine.any ? codeLine.end : run.begin;
 
 				const size_t indent = codeLine.text.size() - (run.end - run.begin);
+				const bool blank = codeLine.text.find_first_not_of(' ') >= indent;
+				const size_t start = blank ? IndentStart(run.begin, indent) : std::string_view::npos;
 
-				if (codeLine.any && indent > 0 && run.begin >= indent
-					&& codeLine.text == text.substr(run.begin - indent, run.end - run.begin + indent))
-					run.begin -= (uint32_t)indent;
+				if (start != std::string_view::npos
+					&& codeLine.text.substr(indent) == text.substr(run.begin, run.end - run.begin))
+					run.begin = (uint32_t)start;
 				else if (codeLine.text != text.substr(run.begin, run.end - run.begin))
 					run.shown = Intern(codeLine.text);
 
 				leaf.runs.push_back(run);
+				cursor = std::max(cursor, run.end);
 				codeLine = { };
+			};
+
+			void EnterCode(const MD_BLOCK_CODE_DETAIL& detail)
+			{
+				BeginBlock(BlockKind::Code, 0, Mark::fence);
+				fenceChar = detail.fence_char;
+
+				if (const std::string language = Attribute(detail.lang); !language.empty())
+					leaf.language = Intern(language);
+
+				if (fenceChar == 0)
+					return;
+
+				if (detail.info.size > 0 && InBuffer(detail.info.text))
+				{
+					cursor = OffsetOf(detail.info.text);
+					return;
+				};
+
+				if (const size_t found = text.find(std::string(fence_length, fenceChar), cursor); found != std::string_view::npos)
+					cursor = (uint32_t)found;
+			};
+
+			void LeaveCode()
+			{
+				FinishLeaf();
+
+				if (fenceChar == 0)
+					return;
+
+				const size_t closing = NextLineEnd(cursor);
+				const size_t lineStart = text.rfind('\n', closing == 0 ? 0 : closing - 1);
+				const size_t from = lineStart == std::string_view::npos ? 0 : lineStart;
+
+				if (text.substr(from, closing - from).find(std::string(fence_length, fenceChar)) != std::string_view::npos)
+					cursor = (uint32_t)closing;
+
+				fenceChar = 0;
 			};
 
 			void FinishLeaf()
@@ -905,7 +992,7 @@ namespace Loom::Markdown
 				builder.BeginBlock(BlockKind::Heading, (uint8_t)((MD_BLOCK_H_DETAIL*)detail)->level, Mark::heading);
 				break;
 			case MD_BLOCK_CODE:
-				builder.BeginBlock(BlockKind::Code, 0, Mark::fence);
+				builder.EnterCode(*(MD_BLOCK_CODE_DETAIL*)detail);
 				break;
 			case MD_BLOCK_P:
 				builder.BeginBlock(BlockKind::Paragraph, 0, Mark::none);
@@ -947,9 +1034,11 @@ namespace Loom::Markdown
 				break;
 			case MD_BLOCK_P:
 			case MD_BLOCK_H:
-			case MD_BLOCK_CODE:
 			case MD_BLOCK_TABLE:
 				builder.FinishLeaf();
+				break;
+			case MD_BLOCK_CODE:
+				builder.LeaveCode();
 				break;
 			case MD_BLOCK_THEAD:
 				builder.inHead = false;
@@ -1069,6 +1158,24 @@ namespace Loom::Markdown
 			return { };
 
 		return text.substr(run.begin, run.end - run.begin);
+	};
+
+	std::string CodeOf(
+		const Document& document,
+		std::string_view text,
+		const Block& block)
+	{
+		std::string code;
+
+		for (const Run& run : block.runs)
+		{
+			if (&run != &block.runs.front())
+				code += '\n';
+
+			code += Shown(document, text, run);
+		};
+
+		return code;
 	};
 
 	bool IsWebUrl(std::string_view url)

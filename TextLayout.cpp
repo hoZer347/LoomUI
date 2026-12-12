@@ -23,6 +23,10 @@ namespace Loom::TextLayout
 		constexpr float cell_padding_share = 0.5f;
 		constexpr float ordered_gap_share = 0.25f;
 		constexpr float centre_divisor = 2;
+		constexpr float frame_padding = 8;
+		constexpr float frame_bar_height = 8;
+		constexpr float thumb_inset = 2;
+		constexpr float thumb_min_width = 16;
 		constexpr size_t max_rule_level = 2;
 		constexpr std::string_view widest_letter = "M";
 		constexpr std::string_view number_suffix = ".";
@@ -44,6 +48,7 @@ namespace Loom::TextLayout
 			float indentWidth;
 			const Measure& measure;
 			const FigureHeight& figureHeight;
+			const Measure& codeMeasure;
 			Layout& layout;
 		};
 
@@ -67,6 +72,7 @@ namespace Loom::TextLayout
 			float x = 0;
 			float y = 0;
 			size_t firstOfParagraph = 0;
+			uint32_t frame = 0;
 
 			void NewLine()
 			{
@@ -78,19 +84,21 @@ namespace Loom::TextLayout
 				size_t begin,
 				size_t end,
 				float advance,
-				const Run& run)
+				const Run& run,
+				CodeSyntax::Token token = CodeSyntax::Token::Plain)
 			{
 				const bool joins = pieces.size() > firstOfParagraph
 					&& run.shown == 0
 					&& pieces.back().shown == 0
 					&& pieces.back().marks == run.marks
 					&& pieces.back().link == run.link
+					&& pieces.back().token == token
 					&& pieces.back().y == y
 					&& pieces.back().end == begin;
 
 				if (joins)
 					pieces.back().end = (uint32_t)end;
-				else pieces.push_back({ (uint32_t)begin, (uint32_t)end, x, y, run.marks, run.link, run.shown });
+				else pieces.push_back({ (uint32_t)begin, (uint32_t)end, x, y, run.marks, run.link, run.shown, frame, token });
 
 				x += advance;
 			};
@@ -202,33 +210,33 @@ namespace Loom::TextLayout
 			};
 		};
 
-		// Code keeps every space and wraps only when a line is wider than the width.
-		void PlaceCodeLine(
+		// Code keeps every space and never wraps: a line wider than its frame scrolls. Returns the line's width.
+		float PlaceCodeLine(
 			Placer& placer,
 			const Context& context,
-			const Run& run)
+			const Run& run,
+			CodeSyntax::Language language,
+			CodeSyntax::State& state)
 		{
-			size_t at = run.begin;
-
-			while (at < run.end)
+			if (run.shown != 0)
+				placer.Place(run.begin, run.end, context.codeMeasure(Markdown::StringOf(context.document, run.shown)), run);
+			else
 			{
-				float fitted = 0;
-				size_t fit = Fit(context.text.substr(at, run.end - at), placer.width - placer.x, context.measure, fitted);
+				const std::string_view line = context.text.substr(run.begin, run.end - run.begin);
 
-				if (fit == 0)
+				for (const CodeSyntax::Span& span : CodeSyntax::Tokenise(language, line, state))
 				{
-					fit = std::min(CodePointLength(context.text[at]), run.end - at);
-					fitted = context.measure(context.text.substr(at, fit));
+					const float advance = context.codeMeasure(line.substr(span.begin, span.end - span.begin));
+
+					placer.Place(run.begin + span.begin, run.begin + span.end, advance, run, span.token);
 				};
-
-				placer.Place(at, at + fit, fitted, run);
-				at += fit;
-
-				if (at < run.end)
-					placer.NewLine();
 			};
 
+			const float width = placer.x - placer.left;
+
 			placer.NewLine();
+
+			return width;
 		};
 
 		#pragma endregion
@@ -396,31 +404,43 @@ namespace Loom::TextLayout
 		float LayOutCode(
 			const Context& context,
 			const Block& block,
+			size_t index,
 			float left,
 			float top)
 		{
-			if (block.runs.empty())
-				return top;
+			const float width = context.width - left;
+			const float head = context.lineHeight;
+			const size_t lines = std::max<size_t>(block.runs.size(), 1);
+
+			CodeFrame frame;
+			frame.block = (uint32_t)index;
+			frame.language = block.language;
+			frame.header = { left, top, width, head };
+			frame.copy = { left + width - head, top, head, head };
+			frame.body = { left + frame_padding, top + head, std::max(0.0f, width - frame_padding * 2), context.lineHeight * lines };
 
 			Placer placer{ context.layout.pieces, context.width, context.lineHeight };
-			placer.left = left;
-			placer.x = left;
-			placer.y = top;
+			placer.left = frame.body.x;
+			placer.x = frame.body.x;
+			placer.y = frame.body.y;
 			placer.firstOfParagraph = context.layout.pieces.size();
+			placer.frame = (uint32_t)context.layout.frames.size() + 1;
+
+			const CodeSyntax::Language language = CodeSyntax::LanguageOf(Markdown::StringOf(context.document, block.language));
+			CodeSyntax::State state;
 
 			for (const Run& run : block.runs)
-				PlaceCodeLine(placer, context, run);
+				frame.content = std::max(frame.content, PlaceCodeLine(placer, context, run, language, state));
 
-			Ornament back;
-			back.kind = OrnamentKind::CodeBack;
-			back.x = left;
-			back.y = top;
-			back.width = context.width - left;
-			back.height = placer.y - top;
+			const float bodyEnd = frame.body.y + frame.body.height;
 
-			context.layout.ornaments.push_back(back);
+			if (frame.MaxScroll() > 0)
+				frame.bar = { frame.body.x, bodyEnd, frame.body.width, frame_bar_height };
 
-			return placer.y;
+			frame.outer = { left, top, width, bodyEnd + std::max(frame.bar.height, frame_padding) - top };
+			context.layout.frames.push_back(frame);
+
+			return top + frame.outer.height;
 		};
 
 		float CellWidth(
@@ -620,13 +640,14 @@ namespace Loom::TextLayout
 		float LayOutBlock(
 			const Context& context,
 			const Block& block,
+			size_t index,
 			float left,
 			float top)
 		{
 			switch (block.kind)
 			{
 				case BlockKind::Code:
-					return LayOutCode(context, block, left, top);
+					return LayOutCode(context, block, index, left, top);
 
 				case BlockKind::Table:
 					return LayOutTable(context, block, left, top);
@@ -671,24 +692,63 @@ namespace Loom::TextLayout
 
 		#pragma region Hit testing
 
+		// Where pieces sit once their frames are scrolled, and how wide they are in their own font.
+		struct Placed
+		{
+			const Layout& layout;
+			const Markdown::Document& document;
+			std::string_view text;
+			const Measure& measure;
+			const Measure& codeMeasure;
+			Scrolls scrolls;
+
+			const Measure& MeasureOf(const Piece& piece) const
+			{
+				return piece.frame != 0 && codeMeasure ? codeMeasure : measure;
+			};
+
+			float X(const Piece& piece) const
+			{
+				return piece.x - ScrollOf(scrolls, piece.frame);
+			};
+
+			float Width(const Piece& piece) const
+			{
+				return MeasureOf(piece)(ShownText(document, text, piece));
+			};
+
+			// Whether x is where a piece shows: anywhere for text, inside its frame's body for code.
+			bool Shows(
+				const Piece& piece,
+				float x) const
+			{
+				if (piece.frame == 0)
+					return true;
+
+				const Box& body = layout.frames[piece.frame - 1].body;
+
+				return x >= body.x && x < body.x + body.width;
+			};
+		};
+
 		const Piece* PieceAt(
-			const Layout& layout,
-			const Markdown::Document& document,
-			std::string_view text,
+			const Placed& placed,
 			float x,
 			float y,
-			float lineHeight,
-			const Measure& measure)
+			float lineHeight)
 		{
-			const auto found = std::ranges::find_if(layout.pieces, [&document, text, x, y, lineHeight, &measure](const Piece& piece)
+			const auto found = std::ranges::find_if(placed.layout.pieces, [&placed, x, y, lineHeight](const Piece& piece)
 			{
+				const float left = placed.X(piece);
+
 				return y >= piece.y
 					&& y < piece.y + lineHeight
-					&& x >= piece.x
-					&& x < piece.x + measure(ShownText(document, text, piece));
+					&& x >= left
+					&& x < left + placed.Width(piece)
+					&& placed.Shows(piece, x);
 			});
 
-			return found == layout.pieces.end() ? nullptr : &*found;
+			return found == placed.layout.pieces.end() ? nullptr : &*found;
 		};
 
 		#pragma endregion
@@ -813,6 +873,35 @@ namespace Loom::TextLayout
 
 	#pragma endregion
 
+	#pragma region Frames
+
+	Box CodeFrame::Thumb(float scroll) const
+	{
+		const float maxScroll = MaxScroll();
+		const float track = std::max(0.0f, bar.width - thumb_inset * 2);
+		const float width = std::min(track, std::max(thumb_min_width, track * body.width / std::max(content, body.width)));
+		const float share = maxScroll > 0 ? std::clamp(scroll, 0.0f, maxScroll) / maxScroll : 0;
+
+		return { bar.x + thumb_inset + (track - width) * share, bar.y + thumb_inset, width, std::max(0.0f, bar.height - thumb_inset * 2) };
+	};
+
+	float CodeFrame::ScrollAt(float thumbX) const
+	{
+		const float track = std::max(0.0f, bar.width - thumb_inset * 2);
+		const float room = track - Thumb(0).width;
+
+		return room > 0 ? std::clamp((thumbX - bar.x - thumb_inset) / room, 0.0f, 1.0f) * MaxScroll() : 0;
+	};
+
+	float ScrollOf(
+		Scrolls scrolls,
+		uint32_t frame)
+	{
+		return frame != 0 && frame <= scrolls.size() ? scrolls[frame - 1] : 0;
+	};
+
+	#pragma endregion
+
 	#pragma region Layout
 
 	Layout LayOut(
@@ -822,10 +911,11 @@ namespace Loom::TextLayout
 		float lineHeight,
 		float indentWidth,
 		const Measure& measure,
-		const FigureHeight& figureHeight)
+		const FigureHeight& figureHeight,
+		const Measure& codeMeasure)
 	{
 		Layout layout;
-		Extend(layout, text, document, 0, width, lineHeight, indentWidth, measure, figureHeight);
+		Extend(layout, text, document, 0, width, lineHeight, indentWidth, measure, figureHeight, codeMeasure);
 
 		return layout;
 	};
@@ -839,7 +929,8 @@ namespace Loom::TextLayout
 		float lineHeight,
 		float indentWidth,
 		const Measure& measure,
-		const FigureHeight& figureHeight)
+		const FigureHeight& figureHeight,
+		const Measure& codeMeasure)
 	{
 		float y = layout.height;
 
@@ -847,11 +938,12 @@ namespace Loom::TextLayout
 		{
 			layout.pieces.resize(layout.starts[from].piece);
 			layout.ornaments.resize(layout.starts[from].ornament);
+			layout.frames.resize(layout.starts[from].frame);
 			y = layout.starts[from].y;
 			layout.starts.resize(from);
 		};
 
-		const Context context{ text, document, width, lineHeight, indentWidth, measure, figureHeight, layout };
+		const Context context{ text, document, width, lineHeight, indentWidth, measure, figureHeight, codeMeasure ? codeMeasure : measure, layout };
 
 		for (size_t index = layout.starts.size(); index < document.blocks.size(); index++)
 		{
@@ -860,7 +952,7 @@ namespace Loom::TextLayout
 			const size_t firstOrnament = layout.ornaments.size();
 			const float gapTop = y;
 
-			layout.starts.push_back({ (uint32_t)layout.pieces.size(), (uint32_t)firstOrnament, y });
+			layout.starts.push_back({ (uint32_t)layout.pieces.size(), (uint32_t)firstOrnament, (uint32_t)layout.frames.size(), y });
 
 			if (block.spaced)
 				y += lineHeight * blank_line;
@@ -869,7 +961,7 @@ namespace Loom::TextLayout
 			const Columns columns = ColumnsOf(context, block);
 
 			AddMarkers(context, block, columns, top);
-			y = LayOutBlock(context, block, columns.content, top);
+			y = LayOutBlock(context, block, index, columns.content, top);
 			AddBars(context, block, previous, columns, gapTop, top, y);
 
 			std::stable_sort(
@@ -895,44 +987,80 @@ namespace Loom::TextLayout
 		float x,
 		float y,
 		float lineHeight,
-		const Measure& measure)
+		const Measure& measure,
+		const Measure& codeMeasure,
+		Scrolls scrolls)
 	{
-		const Piece* last = nullptr;
+		if (layout.pieces.empty())
+			return 0;
+
+		const auto header = std::ranges::find_if(layout.frames, [y](const CodeFrame& frame) { return y >= frame.header.y && y < frame.body.y; });
+
+		if (header != layout.frames.end())
+		{
+			const uint32_t number = (uint32_t)(header - layout.frames.begin()) + 1;
+			const auto first = std::ranges::find(layout.pieces, number, &Piece::frame);
+
+			if (first != layout.pieces.end())
+				return first->begin;
+		};
+
+		const Placed placed{ layout, document, text, measure, codeMeasure, scrolls };
+		const auto apart = [](float point, float from, float to) { return point < from ? from - point : std::max(0.0f, point - to); };
+		const auto lineApart = [y, lineHeight, &apart](const Piece& piece) { return apart(y, piece.y, piece.y + lineHeight); };
+		const Piece& onLine = std::ranges::min(layout.pieces, { }, lineApart);
+		const float lineY = onLine.y;
+
+		if (onLine.frame != 0)
+		{
+			const Box& body = layout.frames[onLine.frame - 1].body;
+
+			x = std::clamp(x, body.x, body.x + body.width);
+		};
+
+		const Piece* nearest = nullptr;
+		float nearestApart = 0;
 
 		for (const Piece& piece : layout.pieces)
 		{
-			if (last != nullptr && last->y != piece.y && last->y + lineHeight > y)
-				break;
+			if (piece.y != lineY)
+				continue;
 
-			if (last == nullptr || last->y != piece.y || x >= piece.x)
-				last = &piece;
+			const float left = placed.X(piece);
+			const float distance = apart(x, left, left + placed.Width(piece));
 
-			if (last == &piece && x < piece.x)
-				return piece.begin;
+			if (nearest == nullptr || distance <= nearestApart)
+			{
+				nearest = &piece;
+				nearestApart = distance;
+			};
 		};
 
-		if (last == nullptr)
-			return 0;
+		const float left = placed.X(*nearest);
 
-		if (last->shown != 0)
-			return x < last->x + measure(ShownText(document, text, *last)) / centre_divisor ? last->begin : last->end;
+		if (x <= left)
+			return nearest->begin;
 
-		float at = last->x;
-		size_t offset = last->begin;
+		if (nearest->shown != 0)
+			return x < left + placed.Width(*nearest) / centre_divisor ? nearest->begin : nearest->end;
 
-		while (offset < last->end)
+		const Measure& pieceMeasure = placed.MeasureOf(*nearest);
+		float at = left;
+		size_t offset = nearest->begin;
+
+		while (offset < nearest->end)
 		{
 			const size_t length = CodePointLength(text[offset]);
-			const float advance = measure(text.substr(offset, length));
+			const float advance = pieceMeasure(text.substr(offset, length));
 
-			if (at + advance / 2 > x)
+			if (at + advance / centre_divisor > x)
 				break;
 
 			at += advance;
 			offset += length;
 		};
 
-		return std::min<size_t>(offset, last->end);
+		return std::min<size_t>(offset, nearest->end);
 	};
 
 	bool OnText(
@@ -942,9 +1070,11 @@ namespace Loom::TextLayout
 		float x,
 		float y,
 		float lineHeight,
-		const Measure& measure)
+		const Measure& measure,
+		const Measure& codeMeasure,
+		Scrolls scrolls)
 	{
-		return PieceAt(layout, document, text, x, y, lineHeight, measure) != nullptr;
+		return PieceAt({ layout, document, text, measure, codeMeasure, scrolls }, x, y, lineHeight) != nullptr;
 	};
 
 	const Piece* LinkAt(
@@ -954,9 +1084,11 @@ namespace Loom::TextLayout
 		float x,
 		float y,
 		float lineHeight,
-		const Measure& measure)
+		const Measure& measure,
+		const Measure& codeMeasure,
+		Scrolls scrolls)
 	{
-		const Piece* const piece = PieceAt(layout, document, text, x, y, lineHeight, measure);
+		const Piece* const piece = PieceAt({ layout, document, text, measure, codeMeasure, scrolls }, x, y, lineHeight);
 
 		return piece != nullptr && piece->link != 0 ? piece : nullptr;
 	};

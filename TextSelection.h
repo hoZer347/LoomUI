@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CodeFrames.h"
 #include "TextLayout.h"
 
 #include "imgui.h"
@@ -84,6 +85,7 @@ namespace Loom
 			TextLayout::Layout layout;
 			float lineHeight = 0;
 			ImVec2 size{ };
+			CodeFrames frames;
 		};
 
 		struct Drawn

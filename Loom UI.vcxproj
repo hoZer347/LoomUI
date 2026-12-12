@@ -70,6 +70,8 @@
     <ClInclude Include="Browser.h" />
     <ClInclude Include="ChatInput.h" />
     <ClInclude Include="Chime.h" />
+    <ClInclude Include="CodeFrames.h" />
+    <ClInclude Include="CodeSyntax.h" />
     <ClInclude Include="ConsoleGuard.h" />
     <ClInclude Include="EditorIcons.h" />
     <ClInclude Include="EditorTheme.h" />
@@ -113,6 +115,8 @@
     <ClCompile Include="Browser.cpp" />
     <ClCompile Include="ChatInput.cpp" />
     <ClCompile Include="Chime.cpp" />
+    <ClCompile Include="CodeFrames.cpp" />
+    <ClCompile Include="CodeSyntax.cpp" />
     <ClCompile Include="ConsoleGuard.cpp" />
     <ClCompile Include="EditorTheme.cpp" />
     <ClCompile Include="ExtensionRegistry.cpp" />

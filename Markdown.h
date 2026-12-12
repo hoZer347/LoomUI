@@ -111,6 +111,8 @@ namespace Loom::Markdown
 		std::vector<Run> runs;
 		// A figure's file.
 		StringRef path = 0;
+		// A code block's language, the first word after its fence.
+		StringRef language = 0;
 		std::vector<Align> columns;
 		// A table's rows, each a cell for every column.
 		std::vector<std::vector<Cell>> rows;
@@ -137,6 +139,12 @@ namespace Loom::Markdown
 
 	// What a run shows: its own text, or what stands in for it.
 	std::string_view Shown(const Document& document, std::string_view text, const Run& run);
+
+	// The text a code block holds, its lines joined by newlines, with no fence and no trailing newline.
+	std::string CodeOf(
+		const Document& document,
+		std::string_view text,
+		const Block& block);
 
 	// Whether url is http or https, the only links a click opens.
 	bool IsWebUrl(std::string_view url);
