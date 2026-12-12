@@ -74,6 +74,7 @@ namespace Loom
 			std::vector<std::string> arguments;
 			std::vector<std::string> dropped;
 			std::string project;
+			std::string tabState;
 			std::filesystem::path placementFile;
 			std::optional<Placement> placed{ };
 			std::optional<Placement> lastPlacement{ };
@@ -505,6 +506,8 @@ namespace Loom
 			RenderFrame(!minimised);
 
 			Call(app.callbacks.frameDone);
+
+			ExtensionRegistry::SaveIfTabsChanged(app.tabState);
 
 			if (minimised)
 				continue;

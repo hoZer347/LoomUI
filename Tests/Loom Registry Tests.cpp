@@ -3,6 +3,7 @@
 #include "ExtensionRegistry.h"
 
 #include "Testing/Headless.h"
+#include "Testing/TempFolder.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -11,8 +12,12 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace Loom;
@@ -31,12 +36,20 @@ namespace
 	constexpr ImVec2 panel_size{ 200, 200 };
 	constexpr ImVec2 over_alpha{ 100, 100 };
 	constexpr ImVec2 over_beta{ 400, 400 };
+	constexpr const char* layout_file = "imgui.ini";
+	constexpr const char* dock_name = "Dock";
 
 	struct Context final
 	{
 		Context(const Context&) = delete;
 		Context& operator=(const Context&) = delete;
-		Context() = default;
+		Context() :
+			Context(0)
+		{ };
+
+		explicit Context(const ImGuiConfigFlags config) :
+			m_screen{ Loom::Testing::Headless::Options{ { display_side, display_side }, 1.0f / 60, ImGuiBackendFlags_RendererHasTextures, false, config } }
+		{ };
 
 	private:
 		struct Cleared final
@@ -53,7 +66,7 @@ namespace
 		};
 
 		const Cleared m_cleared;
-		const Loom::Testing::Headless m_screen{ Loom::Testing::Headless::Options{ { display_side, display_side }, 1.0f / 60, ImGuiBackendFlags_RendererHasTextures, false } };
+		const Loom::Testing::Headless m_screen;
 	};
 
 	struct Items final : ImGuiItemListener
@@ -102,6 +115,32 @@ namespace
 	{
 		std::vector<std::string> dropped;
 		Frame(dropped);
+	};
+
+	void DockedFrames(const ImGuiID dock)
+	{
+		for (int frame = 0; frame < settle_frames; ++frame)
+		{
+			ImGui::NewFrame();
+			ImGui::DockSpaceOverViewport(dock);
+			std::vector<std::string> dropped;
+			ExtensionRegistry::DrawAll("project", dropped);
+			ImGui::Render();
+		};
+	};
+
+	ImGuiID SelectedTab(const ExtensionRegistry::Panel& panel)
+	{
+		const ImGuiWindow* const window = ImGui::FindWindowByName(panel.title.c_str());
+
+		return window != nullptr && window->DockNode != nullptr && window->DockNode->TabBar != nullptr ? window->DockNode->TabBar->SelectedTabId : 0;
+	};
+
+	ImGuiID TabOf(const ExtensionRegistry::Panel& panel)
+	{
+		const ImGuiWindow* const window = ImGui::FindWindowByName(panel.title.c_str());
+
+		return window != nullptr ? window->TabId : 0;
 	};
 
 	std::string Joined(const std::vector<std::string>& labels)
@@ -308,6 +347,339 @@ TEST_CASE("a settings line with no = or under another entry changes nothing")
 	ImGui::LoadIniSettingsFromMemory("[LoomRegistryTests][Panels]\nAlpha\n[LoomRegistryTests][Other]\nAlpha=1\n");
 
 	CHECK_FALSE(Last().shown);
+}
+
+TEST_CASE("a shown id no panel has goes to restore, and the panel it adds shows and is written back")
+{
+	const Context context;
+	std::vector<std::string> asked;
+
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(
+		settings_type,
+		[&asked](const std::string_view id)
+		{
+			asked.emplace_back(id);
+			ExtensionRegistry::AddPanel("I", std::string(id), [](const std::string&) { });
+			return true;
+		});
+
+	ImGui::LoadIniSettingsFromMemory("[LoomRegistryTests][Panels]\nAlpha=1\nGamma=1\nDelta=1\n");
+
+	REQUIRE(asked == std::vector<std::string>{ "Gamma", "Delta" });
+	REQUIRE(ExtensionRegistry::Panels().size() == 3);
+	CHECK(Last().shown);
+	CHECK(ExtensionRegistry::Named(Last(), "Delta"));
+	CHECK(std::string(ImGui::SaveIniSettingsToMemory()).find("[LoomRegistryTests][Panels]\nAlpha=1\nGamma=1\nDelta=1\n\n") != std::string::npos);
+}
+
+TEST_CASE("an id restore refuses marks the layout changed and is gone from the next write")
+{
+	const Context context;
+
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(settings_type, [](const std::string_view) { return false; });
+	ImGui::GetCurrentContext()->SettingsDirtyTimer = 0;
+
+	ImGui::LoadIniSettingsFromMemory("[LoomRegistryTests][Panels]\nAlpha=1\nGone=1\n");
+
+	CHECK(ImGui::GetCurrentContext()->SettingsDirtyTimer > 0);
+	CHECK(Last().shown);
+
+	const std::string layout = ImGui::SaveIniSettingsToMemory();
+
+	CHECK(layout.find("Gone") == std::string::npos);
+	CHECK(layout.find("Alpha=1") != std::string::npos);
+}
+
+TEST_CASE("a hidden id no panel has is not given to restore and leaves the layout unchanged")
+{
+	const Context context;
+	int asked = 0;
+
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(
+		settings_type,
+		[&asked](const std::string_view)
+		{
+			++asked;
+			return false;
+		});
+	ImGui::GetCurrentContext()->SettingsDirtyTimer = 0;
+
+	ImGui::LoadIniSettingsFromMemory("[LoomRegistryTests][Panels]\nAlpha=0\nGone=0\n");
+
+	CHECK(asked == 0);
+	CHECK(ImGui::GetCurrentContext()->SettingsDirtyTimer == 0);
+	CHECK(std::string(ImGui::SaveIniSettingsToMemory()).find("Gone") == std::string::npos);
+}
+
+TEST_CASE("settings added again with no restore stop asking the last one")
+{
+	const Context context;
+	int asked = 0;
+
+	ExtensionRegistry::AddPanelSettings(
+		settings_type,
+		[&asked](const std::string_view)
+		{
+			++asked;
+			return false;
+		});
+	ExtensionRegistry::AddPanelSettings(settings_type);
+
+	ImGui::LoadIniSettingsFromMemory("[LoomRegistryTests][Panels]\nGone=1\n");
+
+	CHECK(asked == 0);
+}
+
+TEST_CASE("broken layout text under the panels entry restores nothing and changes no panel")
+{
+	const Context context;
+	std::vector<std::string> asked;
+
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(
+		settings_type,
+		[&asked](const std::string_view id)
+		{
+			asked.emplace_back(id);
+			return false;
+		});
+
+	ImGui::LoadIniSettingsFromMemory("[LoomRegistryTests][Panels]\n\x01\xff\xfe\n===\nAlpha\n");
+
+	CHECK_FALSE(Last().shown);
+
+	for (const std::string& id : asked)
+		CHECK(id != "Alpha");
+}
+
+TEST_CASE("the tab state follows which panels show, and which docked tab is selected and in what order")
+{
+	const Context context(ImGuiConfigFlags_DockingEnable);
+
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::Panel& alpha = Last();
+	ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+	ExtensionRegistry::Panel& beta = Last();
+	alpha.shown = true;
+	const std::string alone = ExtensionRegistry::TabState();
+
+	beta.shown = true;
+	const std::string both = ExtensionRegistry::TabState();
+
+	CHECK(both != alone);
+
+	const ImGuiID dock = ImHashStr(dock_name);
+	const auto frames = [dock]
+	{
+		DockedFrames(dock);
+	};
+
+	frames();
+	const std::string floating = ExtensionRegistry::TabState();
+	ImGui::DockBuilderDockWindow(alpha.title.c_str(), dock);
+	ImGui::DockBuilderDockWindow(beta.title.c_str(), dock);
+	frames();
+	const std::string docked = ExtensionRegistry::TabState();
+
+	CHECK(docked != floating);
+
+	ImGui::FocusWindow(ImGui::FindWindowByName(alpha.title.c_str()));
+	frames();
+	const std::string alphaSelected = ExtensionRegistry::TabState();
+	ImGui::FocusWindow(ImGui::FindWindowByName(beta.title.c_str()));
+	frames();
+
+	CHECK(ExtensionRegistry::TabState() != alphaSelected);
+
+	const std::string betaSelected = ExtensionRegistry::TabState();
+	frames();
+
+	CHECK(ExtensionRegistry::TabState() == betaSelected);
+}
+
+TEST_CASE("docked tabs made from a loaded layout keep its selected tab, not the last one drawn")
+{
+	std::string saved;
+
+	{
+		const Context context(ImGuiConfigFlags_DockingEnable);
+		ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+		ExtensionRegistry::Panel& alpha = Last();
+		ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+		ExtensionRegistry::Panel& beta = Last();
+		ExtensionRegistry::AddPanelSettings(settings_type);
+		alpha.shown = true;
+		beta.shown = true;
+		const ImGuiID dock = ImHashStr(dock_name);
+		DockedFrames(dock);
+		ImGui::DockBuilderDockWindow(alpha.title.c_str(), dock);
+		ImGui::DockBuilderDockWindow(beta.title.c_str(), dock);
+		DockedFrames(dock);
+		ImGui::FocusWindow(ImGui::FindWindowByName(alpha.title.c_str()));
+		DockedFrames(dock);
+
+		REQUIRE(SelectedTab(alpha) == TabOf(alpha));
+
+		saved = ImGui::SaveIniSettingsToMemory();
+	}
+
+	const Context context(ImGuiConfigFlags_DockingEnable);
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	const ExtensionRegistry::Panel& alpha = Last();
+	ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(settings_type);
+	ImGui::LoadIniSettingsFromMemory(saved.c_str());
+	DockedFrames(ImHashStr(dock_name));
+
+	CHECK(SelectedTab(alpha) == TabOf(alpha));
+}
+
+TEST_CASE("focusing a panel whose window is not made yet selects its docked tab once it is drawn")
+{
+	std::string saved;
+
+	{
+		const Context context(ImGuiConfigFlags_DockingEnable);
+		ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+		ExtensionRegistry::Panel& alpha = Last();
+		ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+		ExtensionRegistry::Panel& beta = Last();
+		ExtensionRegistry::AddPanelSettings(settings_type);
+		alpha.shown = true;
+		beta.shown = true;
+		const ImGuiID dock = ImHashStr(dock_name);
+		DockedFrames(dock);
+		ImGui::DockBuilderDockWindow(alpha.title.c_str(), dock);
+		ImGui::DockBuilderDockWindow(beta.title.c_str(), dock);
+		DockedFrames(dock);
+		saved = ImGui::SaveIniSettingsToMemory();
+	}
+
+	const Context context(ImGuiConfigFlags_DockingEnable);
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::Panel& alpha = Last();
+	ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(settings_type);
+	ImGui::LoadIniSettingsFromMemory(saved.c_str());
+
+	REQUIRE(ImGui::FindWindowByName(alpha.title.c_str()) == nullptr);
+
+	ExtensionRegistry::Focus(alpha);
+	DockedFrames(ImHashStr(dock_name));
+
+	CHECK(SelectedTab(alpha) == TabOf(alpha));
+	CHECK_FALSE(alpha.focusing);
+}
+
+TEST_CASE("the last panel focused before the windows are made is the selected tab, not the last one drawn")
+{
+	std::string saved;
+
+	{
+		const Context context(ImGuiConfigFlags_DockingEnable);
+		ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+		ExtensionRegistry::Panel& alpha = Last();
+		ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+		ExtensionRegistry::Panel& beta = Last();
+		ExtensionRegistry::AddPanel("I", "Gamma", [](const std::string&) { });
+		ExtensionRegistry::Panel& gamma = Last();
+		ExtensionRegistry::AddPanelSettings(settings_type);
+		alpha.shown = true;
+		beta.shown = true;
+		gamma.shown = true;
+		const ImGuiID dock = ImHashStr(dock_name);
+		DockedFrames(dock);
+		ImGui::DockBuilderDockWindow(alpha.title.c_str(), dock);
+		ImGui::DockBuilderDockWindow(beta.title.c_str(), dock);
+		ImGui::DockBuilderDockWindow(gamma.title.c_str(), dock);
+		DockedFrames(dock);
+		saved = ImGui::SaveIniSettingsToMemory();
+	}
+
+	const Context context(ImGuiConfigFlags_DockingEnable);
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::Panel& alpha = Last();
+	ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+	ExtensionRegistry::Panel& beta = Last();
+	ExtensionRegistry::AddPanel("I", "Gamma", [](const std::string&) { });
+	ExtensionRegistry::Panel& gamma = Last();
+	ExtensionRegistry::AddPanelSettings(settings_type);
+	ImGui::LoadIniSettingsFromMemory(saved.c_str());
+
+	ExtensionRegistry::Focus(alpha);
+	ExtensionRegistry::Focus(beta);
+	ExtensionRegistry::Focus(gamma);
+	ExtensionRegistry::Focus(beta);
+
+	CHECK_FALSE(alpha.focusing);
+	CHECK(beta.focusing);
+	CHECK_FALSE(gamma.focusing);
+
+	DockedFrames(ImHashStr(dock_name));
+
+	CHECK(SelectedTab(beta) == TabOf(beta));
+}
+
+TEST_CASE("windows made with a panel's pending focus take no focus from it, with no layout file loaded")
+{
+	const Context context;
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::Panel& alpha = Last();
+	ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+	ExtensionRegistry::Panel& beta = Last();
+	ExtensionRegistry::AddPanel("I", "Gamma", [](const std::string&) { });
+	ExtensionRegistry::Panel& gamma = Last();
+	alpha.shown = true;
+	gamma.shown = true;
+
+	ExtensionRegistry::Focus(beta);
+	Frame();
+
+	CHECK(GImGui->NavWindow == ImGui::FindWindowByName(beta.title.c_str()));
+}
+
+TEST_CASE("a tab change writes the layout file at once, the first state only being taken, and nothing writes with no file")
+{
+	const Context context;
+	const Loom::Testing::TempFolder scratch;
+	const std::filesystem::path file = scratch.folder / layout_file;
+	const std::string fileText = file.string();
+
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::AddPanelSettings(settings_type);
+	std::string last;
+
+	CHECK_FALSE(ExtensionRegistry::SaveIfTabsChanged(last));
+
+	Frame();
+	ImGui::GetIO().IniFilename = fileText.c_str();
+
+	CHECK_FALSE(ExtensionRegistry::SaveIfTabsChanged(last));
+	CHECK_FALSE(last.empty());
+	CHECK_FALSE(std::filesystem::exists(file));
+	CHECK_FALSE(ExtensionRegistry::SaveIfTabsChanged(last));
+
+	Last().shown = true;
+
+	CHECK(ExtensionRegistry::SaveIfTabsChanged(last));
+	REQUIRE(std::filesystem::exists(file));
+
+	const std::string written = [&file]
+	{
+		std::ifstream stream(file);
+		return std::string(std::istreambuf_iterator<char>(stream), { });
+	}();
+
+	CHECK(written.find("[LoomRegistryTests][Panels]\nAlpha=1\n") != std::string::npos);
+	CHECK_FALSE(ExtensionRegistry::SaveIfTabsChanged(last));
+
+	ImGui::GetIO().IniFilename = nullptr;
+	Last().shown = false;
+
+	CHECK_FALSE(ExtensionRegistry::SaveIfTabsChanged(last));
 }
 
 #pragma endregion

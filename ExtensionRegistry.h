@@ -36,7 +36,7 @@ namespace Loom
 {
 	// Raised by hand with any change to what an extension calls here or in
 	// EditorGui.h. Nothing checks that it was.
-	inline constexpr int ExtensionApiRevision = 4;
+	inline constexpr int ExtensionApiRevision = 5;
 
 	// An extension calls straight into ImGui and these, and shares the editor's
 	// standard library types. One built against another ImGui, API revision or
@@ -78,6 +78,7 @@ namespace Loom
 			bool shown = false;
 			const void* owner = nullptr;
 			bool listed = true;
+			bool focusing = false;
 		};
 
 		struct MenuItem
@@ -156,19 +157,34 @@ namespace Loom
 				panel.title = std::move(title);
 		};
 
-		// Shows the panel and focuses its window.
+		// Shows the panel and focuses its window, or the window once it is made. The last panel focused before its window is made wins.
 		static void Focus(Panel& panel)
 		{
+			for (Panel& other : Panels())
+				other.focusing = false;
+
 			panel.shown = true;
+			panel.focusing = true;
 			ImGui::SetWindowFocus(panel.title.c_str());
 		};
 
 		// Whether a panel is a Window menu item and keeps its shown state in the layout file. Set listed to false on one that opens and closes by itself.
 		static bool Listed(const Panel& panel) { return panel.listed; };
 
+		using Restore = std::function<bool(std::string_view id)>;
+
 		// Keeps each listed panel's shown state in the layout file as [typeName][Panels], one id=0 or 1 a line.
 		// typeName must outlive the ImGui context.
-		LOOM_UI_API static void AddPanelSettings(const char* typeName);
+		// A shown id no panel has is given to restore, which may add that panel and returns whether it did; one it refuses leaves the file at the next save.
+		LOOM_UI_API static void AddPanelSettings(
+			const char* typeName,
+			Restore restore = { });
+
+		// One line per listed panel: its id, whether it shows and, once its window exists, its dock node, its order there and whether it is that node's selected tab.
+		LOOM_UI_API static std::string TabState();
+
+		// Writes the layout file at once when TabState differs from last, which then holds it. An empty last only takes the state. False, and nothing done, while there is no layout file or it is not loaded yet.
+		LOOM_UI_API static bool SaveIfTabsChanged(std::string& last);
 
 		// One Window menu item per listed panel. A positive itemSpacingY is the row spacing the items take, which a title starting with an icon may need.
 		static void DrawWindowItems(float itemSpacingY = 0.0f)
@@ -195,6 +211,7 @@ namespace Loom
 		// Each frame: every panel's update, then the shown panels between Begin and End, each given the project,
 		// and files dropped from outside handed to the panel they were dropped on. dropped is empty after.
 		// begun is called after each Begin, and drawn once after the last End.
+		// Windows first made in the first call after the layout file loads, or while a panel waits to be focused, take no focus, so the layout's selected tab or the focused panel stays selected.
 		LOOM_UI_API static void DrawAll(
 			const std::string& project,
 			std::vector<std::string>& dropped,

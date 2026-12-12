@@ -2,6 +2,7 @@
 
 #include "imgui_internal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -24,6 +25,23 @@ namespace Loom
 	namespace
 	{
 		constexpr const char* PANEL_ENTRY = "Panels";
+		constexpr const char* TAB_FIELD = "|";
+		constexpr const char* TAB_YES = "1";
+		constexpr const char* TAB_NO = "0";
+
+		ExtensionRegistry::Restore& RestoreFunction()
+		{
+			static ExtensionRegistry::Restore restore{ };
+
+			return restore;
+		};
+
+		bool& LayoutJustLoaded()
+		{
+			static bool loaded = false;
+
+			return loaded;
+		};
 
 		const void* ModuleOf(const void* address)
 		{
@@ -93,8 +111,64 @@ namespace Loom
 		return panels;
 	};
 
-	void ExtensionRegistry::AddPanelSettings(const char* const typeName)
+	std::string ExtensionRegistry::TabState()
 	{
+		std::string state;
+
+		for (const Panel& panel : Panels())
+		{
+			if (!Listed(panel))
+				continue;
+
+			const std::string_view id = PanelId(panel.title);
+
+			state += std::string(id) + TAB_FIELD + (panel.shown ? TAB_YES : TAB_NO);
+
+			if (const ImGuiWindow* const window = ImGui::FindWindowByName(panel.title.c_str()))
+			{
+				const bool selected = window->DockNode != nullptr
+					&& window->DockNode->TabBar != nullptr
+					&& window->DockNode->TabBar->SelectedTabId == window->TabId;
+
+				state += TAB_FIELD + std::to_string(window->DockId) + TAB_FIELD + std::to_string(window->DockOrder) + TAB_FIELD + (selected ? TAB_YES : TAB_NO);
+			};
+
+			state += "\n";
+		};
+
+		return state;
+	};
+
+	bool ExtensionRegistry::SaveIfTabsChanged(std::string& last)
+	{
+		if (ImGui::GetCurrentContext() == nullptr
+			|| ImGui::GetIO().IniFilename == nullptr
+			|| !GImGui->SettingsLoaded)
+			return false;
+
+		std::string state = TabState();
+
+		if (state == last)
+			return false;
+
+		const bool first = last.empty();
+
+		last = std::move(state);
+
+		if (first)
+			return false;
+
+		ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+
+		return true;
+	};
+
+	void ExtensionRegistry::AddPanelSettings(
+		const char* const typeName,
+		Restore restore)
+	{
+		RestoreFunction() = std::move(restore);
+
 		ImGuiSettingsHandler handler;
 		handler.TypeName = typeName;
 		handler.TypeHash = ImHashStr(handler.TypeName);
@@ -113,10 +187,38 @@ namespace Loom
 
 			const std::string_view name(line, equals);
 
+			Panel* matched = nullptr;
+
 			for (Panel& panel : Panels())
 				if (Listed(panel)
 					&& PanelId(panel.title) == name)
+				{
 					panel.shown = equals[1] == '1';
+					matched = &panel;
+				};
+
+			const Restore& restore = RestoreFunction();
+
+			if (matched != nullptr
+				|| equals[1] != '1'
+				|| !restore)
+				return;
+
+			if (!restore(name))
+			{
+				ImGui::MarkIniSettingsDirty();
+				return;
+			};
+
+			for (Panel& panel : Panels())
+				if (Listed(panel)
+					&& PanelId(panel.title) == name)
+					panel.shown = true;
+		};
+
+		handler.ApplyAllFn = [](ImGuiContext*, ImGuiSettingsHandler*)
+		{
+			LayoutJustLoaded() = true;
 		};
 
 		handler.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* handler, ImGuiTextBuffer* buffer)
@@ -150,16 +252,28 @@ namespace Loom
 			if (panel.update)
 				panel.update(project);
 
+		const bool focusPending = std::any_of(Panels().begin(), Panels().end(), [](const Panel& panel) { return panel.shown && panel.focusing; });
+		const bool keepFocus = focusPending || LayoutJustLoaded();
+
 		for (Panel& panel : Panels())
 		{
 			if (!panel.shown)
 				continue;
 
-			const bool open = [&panel, &pad]
+			const bool open = [&panel, &pad, keepFocus]
 			{
-				const auto begin = [&panel](bool* const result)
+				const ImGuiWindow* const window = ImGui::FindWindowByName(panel.title.c_str());
+				const ImGuiWindowFlags flags = window == nullptr && keepFocus ? ImGuiWindowFlags_NoFocusOnAppearing : ImGuiWindowFlags_None;
+				const bool made = window != nullptr;
+
+				const auto begin = [&panel, flags, made](bool* const result)
 				{
-					*result = ImGui::Begin(panel.title.c_str(), &panel.shown);
+					if (panel.focusing
+						&& !made)
+						ImGui::SetNextWindowFocus();
+
+					panel.focusing = false;
+					*result = ImGui::Begin(panel.title.c_str(), &panel.shown, flags);
 				};
 
 				bool began = false;
@@ -171,7 +285,6 @@ namespace Loom
 				};
 
 				// A floating window keeps its title bar at the normal height; one not made yet may be docked by saved layout.
-				const ImGuiWindow* const window = ImGui::FindWindowByName(panel.title.c_str());
 				pad(window == nullptr || window->DockId != 0, [&begin, &began] { begin(&began); });
 
 				return began;
@@ -199,5 +312,6 @@ namespace Loom
 			drawn();
 
 		dropped.clear();
+		LayoutJustLoaded() = false;
 	};
 };
