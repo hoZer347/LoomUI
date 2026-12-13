@@ -27,10 +27,10 @@ namespace Loom::Files
 	* - A lock file Windows gives up however the process ends
 	*/
 
-	// A file that cannot be opened reads as empty.
+	// A file that cannot be opened reads as empty. Never refused by, nor stopping, a writer moving a new copy over it.
 	std::string ReadWhole(const std::filesystem::path& file);
 
-	// Each line without its line ending, the last one even with none. A file that cannot be opened has no lines.
+	// Each line without its line ending, the last one even with none. A file that cannot be opened has no lines. Read the way ReadWhole reads.
 	std::vector<std::string> ReadLines(const std::filesystem::path& file);
 
 	// Replaces the file's contents, held open alone while written. False when it could not be written whole.
@@ -110,7 +110,7 @@ namespace Loom::Files
 		// A file whose folder is not there fails to write when this is false.
 		bool makeFolder = true;
 
-		// Moving the partial into place is tried this often, a millisecond apart, as readers may hold the file.
+		// Moving the partial into place is tried this often, a millisecond apart, as a reader that does not share delete may hold the file.
 		int attempts = 1;
 
 		// When false, an existing file is never replaced: the write fails and the first writer's file stays.
@@ -120,7 +120,7 @@ namespace Loom::Files
 		bool userOnly = false;
 	};
 
-	// Creates the file's folder, writes a partial file and moves it over the file. The partial does not outlive a failure.
+	// Creates the file's folder, writes a partial file and moves it over the file, even while readers that share delete have it open. The partial does not outlive a failure.
 	bool WriteAtomic(
 		const std::filesystem::path& file,
 		const std::string& text,

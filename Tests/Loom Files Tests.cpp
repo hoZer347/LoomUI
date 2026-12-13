@@ -5,6 +5,7 @@
 #include "Testing/TempFolder.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <iterator>
@@ -190,6 +191,74 @@ TEST_SUITE("Loom Files")
 
 		CHECK(Files::ReadLines(scratch.folder / "missing.txt").empty());
 		CHECK(Files::ReadLines(empty).empty());
+	};
+
+	TEST_CASE("read whole keeps every byte of a file far larger than one read")
+	{
+		constexpr size_t large = 1 << 20;
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "large.bin";
+		std::string text(large, 'a');
+
+		for (size_t index = 0; index < text.size(); index++)
+			text[index] = static_cast<char>(index % 251);
+
+		WriteBytes(file, text);
+
+		CHECK(Files::ReadWhole(file) == text);
+	};
+
+	TEST_CASE("reads are never refused while another writer keeps moving new copies over the file")
+	{
+		constexpr int rounds = 300;
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "record.json";
+		std::atomic<bool> done = false;
+		std::atomic<int> missed = 0;
+
+		REQUIRE(Files::WriteAtomic(file, "first\nsecond"));
+
+		std::thread reader([&file, &done, &missed]()
+			{
+				while (!done)
+				{
+					missed += Files::ReadWhole(file).empty() ? 1 : 0;
+					missed += Files::ReadLines(file).size() == 2 ? 0 : 1;
+				};
+			});
+
+		for (int round = 0; round < rounds; round++)
+			Files::WriteAtomic(file, "first\nsecond");
+
+		done = true;
+		reader.join();
+
+		CHECK(missed.load() == 0);
+	};
+
+	TEST_CASE("a writer moving a new copy over the file is never stopped by readers")
+	{
+		constexpr int rounds = 300;
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "record.json";
+		std::atomic<bool> done = false;
+		int failed = 0;
+
+		REQUIRE(Files::WriteAtomic(file, "text"));
+
+		std::thread reader([&file, &done]()
+			{
+				while (!done)
+					Files::ReadWhole(file);
+			});
+
+		for (int round = 0; round < rounds; round++)
+			failed += Files::WriteAtomic(file, "text") ? 0 : 1;
+
+		done = true;
+		reader.join();
+
+		CHECK(failed == 0);
 	};
 
 	#pragma endregion

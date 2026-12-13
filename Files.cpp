@@ -1,11 +1,12 @@
 #include "Files.h"
 
-#include <fstream>
-#include <iterator>
+#include <cstddef>
+#include <cstring>
 #include <system_error>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #define NOMINMAX
@@ -27,27 +28,61 @@ namespace Loom::Files
 
 		constexpr size_t sddl_mask_digits = 12;
 		constexpr std::wstring_view sid_prefix = L"S-1-";
+		constexpr DWORD read_chunk = 1 << 16;
+		constexpr char line_feed = '\n';
 	};
 
 	std::string ReadWhole(const std::filesystem::path& file)
 	{
-		std::ifstream stream(file, std::ios::binary);
+		const HANDLE handle = CreateFileW(
+			file.c_str(),
+			GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr,
+			OPEN_EXISTING,
+			FILE_ATTRIBUTE_NORMAL,
+			nullptr);
 
-		return { std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>() };
+		if (handle == INVALID_HANDLE_VALUE)
+			return { };
+
+		std::string text;
+		DWORD read = 0;
+
+		do
+		{
+			const size_t had = text.size();
+			text.resize(had + read_chunk);
+
+			if (!ReadFile(handle, text.data() + had, read_chunk, &read, nullptr))
+				read = 0;
+
+			text.resize(had + read);
+		}
+		while (read > 0);
+
+		CloseHandle(handle);
+
+		return text;
 	};
 
 	std::vector<std::string> ReadLines(const std::filesystem::path& file)
 	{
-		std::ifstream stream(file, std::ios::binary);
+		const std::string text = ReadWhole(file);
 		std::vector<std::string> lines;
-		std::string line;
+		size_t start = 0;
 
-		while (std::getline(stream, line))
+		while (start < text.size())
 		{
+			const size_t end = text.find(line_feed, start);
+			const size_t stop = end == std::string::npos ? text.size() : end;
+			std::string line = text.substr(start, stop - start);
+
 			if (!line.empty() && line.back() == carriage_return)
 				line.pop_back();
 
-			lines.push_back(line);
+			lines.push_back(std::move(line));
+			start = stop + 1;
 		};
 
 		return lines;
@@ -271,6 +306,36 @@ namespace Loom::Files
 
 			return whole;
 		};
+
+		bool ReplaceUnderReaders(
+			const std::filesystem::path& partial,
+			const std::filesystem::path& file)
+		{
+			const HANDLE handle = CreateFileW(
+				partial.c_str(),
+				DELETE | SYNCHRONIZE,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+
+			if (handle == INVALID_HANDLE_VALUE)
+				return false;
+
+			const std::wstring target = std::filesystem::absolute(file).wstring();
+			const size_t nameBytes = target.size() * sizeof(wchar_t);
+			std::vector<std::byte> buffer(sizeof(FILE_RENAME_INFO) + nameBytes);
+			FILE_RENAME_INFO* const info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+			info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+			info->FileNameLength = static_cast<DWORD>(nameBytes);
+			std::memcpy(info->FileName, target.data(), nameBytes);
+
+			const bool renamed = SetFileInformationByHandle(handle, FileRenameInfoEx, info, static_cast<DWORD>(buffer.size()));
+			CloseHandle(handle);
+
+			return renamed;
+		};
 	};
 
 	bool WriteWhole(
@@ -345,6 +410,9 @@ namespace Loom::Files
 		for (int attempt = 0; attempt < how.attempts; attempt++)
 		{
 			const DWORD flags = MOVEFILE_WRITE_THROUGH | (how.replace ? MOVEFILE_REPLACE_EXISTING : 0);
+
+			if (how.replace && ReplaceUnderReaders(partial, file))
+				return true;
 
 			if (MoveFileExW(partial.c_str(), file.c_str(), flags))
 				return true;
