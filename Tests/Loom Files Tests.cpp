@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,7 +43,7 @@ namespace
 
 	std::string PartialOf(const std::filesystem::path& file)
 	{
-		return file.filename().string() + "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+		return file.filename().string() + "." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(GetCurrentThreadId()) + ".tmp";
 	};
 
 	// Holds the file open without delete sharing, so nothing can be moved over it.
@@ -311,6 +312,35 @@ TEST_SUITE("Loom Files")
 		CHECK(ReadBytes(file) == "first");
 		CHECK_FALSE(std::filesystem::exists(scratch.folder / PartialOf(file)));
 		CHECK(Files::WriteAtomic(scratch.folder / "fresh.json", "text", { .replace = false }));
+	};
+
+	TEST_CASE("write atomic from several threads at once lands each write whole")
+	{
+		constexpr int writers = 8;
+		constexpr int rounds = 50;
+		constexpr int patient = 1000;
+
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "shared.json";
+		std::vector<std::thread> threads;
+		std::vector<int> failed(writers);
+
+		for (int writer = 0; writer < writers; writer++)
+			threads.emplace_back([&file, &failed, writer]()
+				{
+					const std::string text(binary_text);
+
+					for (int round = 0; round < rounds; round++)
+						if (!Files::WriteAtomic(file, text, { .flush = false, .attempts = patient }))
+							failed[writer]++;
+				});
+
+		for (std::thread& thread : threads)
+			thread.join();
+
+		CHECK(failed == std::vector<int>(writers));
+		CHECK(ReadBytes(file) == std::string(binary_text));
+		CHECK(std::distance(std::filesystem::directory_iterator(scratch.folder), std::filesystem::directory_iterator()) == 1);
 	};
 
 	TEST_CASE("write atomic writes through the partial it is given")

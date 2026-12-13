@@ -103,7 +103,7 @@ namespace Loom::Files
 
 	struct AtomicWrite final
 	{
-		// Written beside the file as "<file>.<process id>.tmp" when empty.
+		// Written beside the file as "<file>.<process id>.<thread id>.tmp" when empty, so writers never share one.
 		std::filesystem::path partial{ };
 		bool flush = true;
 

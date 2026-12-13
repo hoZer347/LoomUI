@@ -321,7 +321,7 @@ namespace Loom::Files
 		if (partial.empty())
 		{
 			partial = file;
-			partial += "." + std::to_string(GetCurrentProcessId()) + partial_extension;
+			partial += "." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(GetCurrentThreadId()) + partial_extension;
 		};
 
 		ListedAccess access(how.userOnly ? UserOnlyList() : std::wstring());

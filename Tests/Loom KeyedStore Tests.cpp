@@ -31,7 +31,7 @@ namespace
 
 	std::string PartialOf(const std::filesystem::path& file)
 	{
-		return file.filename().string() + "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+		return file.filename().string() + "." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(GetCurrentThreadId()) + ".tmp";
 	};
 
 	HANDLE Hold(const std::filesystem::path& file)
