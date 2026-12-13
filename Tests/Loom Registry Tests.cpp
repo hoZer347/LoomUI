@@ -641,6 +641,34 @@ TEST_CASE("windows made with a panel's pending focus take no focus from it, with
 	CHECK(GImGui->NavWindow == ImGui::FindWindowByName(beta.title.c_str()));
 }
 
+TEST_CASE("a quiet panel shown takes no focus from the focused window, once")
+{
+	const Context context;
+	ExtensionRegistry::AddPanel("I", "Alpha", [](const std::string&) { });
+	ExtensionRegistry::Panel& alpha = Last();
+	ExtensionRegistry::AddPanel("I", "Beta", [](const std::string&) { });
+	ExtensionRegistry::Panel& beta = Last();
+	alpha.shown = true;
+	Frame();
+	ImGui::SetWindowFocus(alpha.title.c_str());
+	Frame();
+
+	beta.shown = true;
+	beta.quiet = true;
+	Frame();
+
+	CHECK(GImGui->NavWindow == ImGui::FindWindowByName(alpha.title.c_str()));
+	CHECK_FALSE(beta.quiet);
+
+	beta.shown = false;
+	Frame();
+	Frame();
+	beta.shown = true;
+	Frame();
+
+	CHECK(GImGui->NavWindow == ImGui::FindWindowByName(beta.title.c_str()));
+}
+
 TEST_CASE("a tab change writes the layout file at once, the first state only being taken, and nothing writes with no file")
 {
 	const Context context;

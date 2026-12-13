@@ -263,7 +263,7 @@ namespace Loom
 			const bool open = [&panel, &pad, keepFocus]
 			{
 				const ImGuiWindow* const window = ImGui::FindWindowByName(panel.title.c_str());
-				const ImGuiWindowFlags flags = window == nullptr && keepFocus ? ImGuiWindowFlags_NoFocusOnAppearing : ImGuiWindowFlags_None;
+				const ImGuiWindowFlags flags = (window == nullptr && keepFocus) || std::exchange(panel.quiet, false) ? ImGuiWindowFlags_NoFocusOnAppearing : ImGuiWindowFlags_None;
 				const bool made = window != nullptr;
 
 				const auto begin = [&panel, flags, made](bool* const result)

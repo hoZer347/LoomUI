@@ -79,6 +79,8 @@ namespace Loom
 			const void* owner = nullptr;
 			bool listed = true;
 			bool focusing = false;
+			// Its window takes no focus the next time it appears.
+			bool quiet = false;
 		};
 
 		struct MenuItem
