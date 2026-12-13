@@ -11,7 +11,7 @@ namespace Loom
 	/**
 	* Loom::KeyedStore
 	* - Text by key, kept in a JSON file across runs, one string per key
-	* - Saved a moment after the last change, and on Flush or destruction
+	* - Saved on the first Update after a change, so a forced end loses nothing typed, and on Flush or destruction
 	*/
 	class KeyedStore final
 	{
@@ -29,7 +29,7 @@ namespace Loom
 		// Empty text erases the key. Setting what is already held changes nothing.
 		void Set(const std::string& key, std::string text);
 
-		// Saves when something changed and has stayed so for the save delay.
+		// Saves when something changed. After a failed save it tries again once the retry delay has passed.
 		void Update(std::chrono::steady_clock::time_point now);
 
 		// Saves now when something changed.
@@ -41,6 +41,6 @@ namespace Loom
 		std::filesystem::path m_file;
 		std::map<std::string, std::string> m_texts{ };
 		bool m_dirty = false;
-		std::chrono::steady_clock::time_point m_changed{ };
+		std::chrono::steady_clock::time_point m_retry{ };
 	};
 };

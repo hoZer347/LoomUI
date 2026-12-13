@@ -130,6 +130,18 @@ TEST_SUITE("Loom KeyedStore")
 		CHECK(reloaded.Get("a") == "bad \xEF\xBF\xBD byte");
 	};
 
+	TEST_CASE("an update straight after a change saves it, so a forced end straight after loses nothing")
+	{
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / store_name;
+
+		KeyedStore store(file);
+		store.Set("a", "ay");
+		store.Update(std::chrono::steady_clock::now());
+
+		CHECK(ReadBytes(file) == "{\n\t\"a\": \"ay\"\n}");
+	};
+
 	TEST_CASE("a save blocked by a held file stays owed and lands once the file is let go")
 	{
 		const TempFolder scratch;
@@ -154,7 +166,7 @@ TEST_SUITE("Loom KeyedStore")
 		CHECK(ReadBytes(file) == "{\n\t\"a\": \"ay\"\n}");
 	};
 
-	TEST_CASE("a failed update waits a full delay before trying again")
+	TEST_CASE("a failed update waits the retry delay before trying again")
 	{
 		const TempFolder scratch;
 		const std::filesystem::path file = scratch.folder / store_name;

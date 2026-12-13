@@ -13,7 +13,7 @@ namespace Loom
 
 	namespace
 	{
-		constexpr std::chrono::milliseconds save_delay{ 1000 };
+		constexpr std::chrono::milliseconds retry_delay{ 1000 };
 		constexpr int flush_attempts = 50;
 		constexpr int update_attempts = 1;
 		constexpr int json_indent = 1;
@@ -61,22 +61,21 @@ namespace Loom
 		else m_texts[key] = std::move(text);
 
 		m_dirty = true;
-		m_changed = std::chrono::steady_clock::now();
 	};
 
 	void KeyedStore::Update(std::chrono::steady_clock::time_point now)
 	{
-		if (!m_dirty || now - m_changed < save_delay)
+		if (!m_dirty || now < m_retry)
 			return;
 
 		if (!Save(update_attempts))
-			m_changed = now;
+			m_retry = now + retry_delay;
 	};
 
 	void KeyedStore::Flush()
 	{
 		if (m_dirty && !Save(flush_attempts))
-			m_changed = std::chrono::steady_clock::now();
+			m_retry = std::chrono::steady_clock::now() + retry_delay;
 	};
 
 	bool KeyedStore::Save(int attempts)
