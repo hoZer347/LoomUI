@@ -766,6 +766,37 @@ TEST_SUITE("Loom Widgets")
 		CHECK(picker.choice.ticked == std::vector<bool>{ false, false, true });
 	};
 
+	TEST_CASE("Choices draws below each option in turn, under that option and before the next")
+	{
+		Harness harness;
+		Widgets::Choice choice;
+		std::vector<size_t> drawn;
+		std::vector<float> belowTops;
+		std::vector<float> optionTops;
+
+		harness.Frame([&]
+		{
+			Widgets::Choices(choices_id, options, true, choice, choices_width, hint, [&drawn, &belowTops, &optionTops](const size_t index)
+			{
+				optionTops.push_back(ImGui::GetItemRectMin().y);
+				drawn.push_back(index);
+				belowTops.push_back(ImGui::GetCursorScreenPos().y);
+				ImGui::Dummy({ choices_width, choices_width });
+			});
+		});
+
+		CHECK(drawn == std::vector<size_t>{ 0, 1, 2 });
+		REQUIRE(optionTops.size() == options.size());
+
+		for (size_t index = 0; index < options.size(); ++index)
+		{
+			CHECK(belowTops[index] > optionTops[index]);
+
+			if (index + 1 < options.size())
+				CHECK(optionTops[index + 1] >= belowTops[index] + choices_width);
+		};
+	};
+
 	TEST_CASE("the text box under the choices takes typing beside the ticks")
 	{
 		Harness harness;

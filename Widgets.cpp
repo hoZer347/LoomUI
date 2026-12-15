@@ -261,7 +261,8 @@ namespace Loom
 		const bool multiple,
 		Choice& choice,
 		const float width,
-		const char* const hint)
+		const char* const hint,
+		const std::function<void(size_t index)>& below)
 	{
 		bool changed = choice.ticked.size() != options.size();
 
@@ -288,6 +289,9 @@ namespace Loom
 				choice.ticked[index] = !ticked;
 				changed = true;
 			};
+
+			if (below)
+				below(index);
 
 			ImGui::PopID();
 		};
