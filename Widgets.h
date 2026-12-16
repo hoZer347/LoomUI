@@ -110,6 +110,14 @@ namespace Loom
 			const char* hint,
 			const std::function<void(size_t index)>& below = { });
 
+		// A word-wrapped text box width wide that grows with its lines up to a cap. hint shows in it while empty. True when
+		// the text changed.
+		bool GrowingText(
+			const char* id,
+			std::string& text,
+			float width,
+			const char* hint);
+
 		// Any tick or non-blank text.
 		bool Answered(const Choice& choice);
 

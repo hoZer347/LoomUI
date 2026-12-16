@@ -296,29 +296,40 @@ namespace Loom
 			ImGui::PopID();
 		};
 
+		changed |= GrowingText("##text", choice.text, width, hint);
+
+		ImGui::PopID();
+		return changed;
+	};
+
+	bool Widgets::GrowingText(
+		const char* const id,
+		std::string& text,
+		const float width,
+		const char* const hint)
+	{
 		const ImGuiStyle& style = ImGui::GetStyle();
 		const float line = ImGui::GetTextLineHeight();
 		const float wrap = std::max(width - style.FramePadding.x * 2, 1.0f);
-		const float wrapped = choice.text.empty() ? line : ImGui::CalcTextSize(choice.text.c_str(), nullptr, false, wrap).y;
+		const float wrapped = text.empty() ? line : ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap).y;
 		const float lines = std::clamp(std::ceil(wrapped / line), 1.0f, ChoicesMaxLines);
 		const float height = lines * line + style.FramePadding.y * 2;
 
-		changed |= ImGui::InputTextMultiline(
-			"##text",
-			choice.text.data(),
-			choice.text.capacity() + 1,
+		const bool changed = ImGui::InputTextMultiline(
+			id,
+			text.data(),
+			text.capacity() + 1,
 			{ width, height },
 			ImGuiInputTextFlags_WordWrap | ImGuiInputTextFlags_CallbackResize,
 			ResizeText,
-			&choice.text);
+			&text);
 
-		if (choice.text.empty() && hint != nullptr && !ImGui::IsItemActive())
+		if (text.empty() && hint != nullptr && !ImGui::IsItemActive())
 			ImGui::GetWindowDrawList()->AddText(
 				{ ImGui::GetItemRectMin().x + style.FramePadding.x, ImGui::GetItemRectMin().y + style.FramePadding.y },
 				ImGui::GetColorU32(ImGuiCol_Text, HintAlpha),
 				hint);
 
-		ImGui::PopID();
 		return changed;
 	};
 
