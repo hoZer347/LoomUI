@@ -21,6 +21,7 @@ namespace Loom
 	struct Process final
 	{
 		class ConsoleGuard;
+		class AudioGuard;
 
 		// A running child, its job and the ends of its pipes. The child dies with the job.
 		struct Launched
