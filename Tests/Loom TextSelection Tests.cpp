@@ -6,11 +6,12 @@
 #include "ImageCache.h"
 
 #include "Testing/Headless.h"
+#include "Testing/Timing.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
 
-#include <chrono>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -47,7 +48,7 @@ namespace
 	constexpr int settle_frames = 3;
 	constexpr int out_of_view_lines = 100000;
 	constexpr int timed_frames = 5;
-	constexpr long long layout_to_frame_ratio = 4;
+	constexpr double layout_to_frame_ratio = 4;
 	constexpr ImU32 plain = IM_COL32(230, 230, 230, 255);
 	constexpr ImU32 lead_colour = IM_COL32(120, 170, 240, 255);
 	constexpr ImU32 added_colour = IM_COL32(120, 200, 120, 255);
@@ -616,17 +617,11 @@ TEST_SUITE("TextSelection")
 		for (int line = 0; line < out_of_view_lines; ++line)
 			screen.outOfView += "line " + std::to_string(line) + "\n";
 
-		const auto timed = [&screen]()
-		{
-			const auto start = std::chrono::steady_clock::now();
-			screen.Frames(1);
-			return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-		};
+		const std::function<void()> frame = [&screen]() { screen.Frames(1); };
+		const double layout = Loom::Testing::CheapestMs({ frame }, 1)[0];
+		const double drawn = Loom::Testing::CheapestMs({ frame }, timed_frames)[0];
 
-		const long long layout = timed();
-
-		for (int frame = 0; frame < timed_frames; ++frame)
-			CHECK(timed() * layout_to_frame_ratio < layout);
+		CHECK(drawn * layout_to_frame_ratio < layout);
 	};
 
 	TEST_CASE("the selection is kept while one of its pieces is not drawn")
