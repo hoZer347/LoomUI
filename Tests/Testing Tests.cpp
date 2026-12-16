@@ -4,13 +4,16 @@
 #include "Headless.h"
 #include "RunTemp.h"
 #include "TempFolder.h"
+#include "Timing.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define NOMINMAX
@@ -36,6 +39,8 @@ namespace
 	constexpr float slow_frame = 1.0f / 30;
 	constexpr int settle_frames = 3;
 	constexpr size_t input_capacity = 64;
+	constexpr int timed_rounds = 20;
+	constexpr auto stall = std::chrono::milliseconds(20);
 
 	// Two buttons in a full-display window, counting their presses; twins share the first one's label.
 	struct Buttons final
@@ -442,6 +447,32 @@ TEST_SUITE("Loom Testing")
 			{ sibling, 0, 2 } };
 
 		CHECK(Descendants(root, entries, snapshot_taken).empty());
+	};
+
+	#pragma endregion
+
+	#pragma region Timing
+
+	TEST_CASE("a call stalled in all but one round is timed by its unstalled round")
+	{
+		int calls = 0;
+
+		const std::vector<double> cheapest = CheapestMs({ []() { }, [&calls]()
+		{
+			if (calls++ > 0)
+				std::this_thread::sleep_for(stall);
+		} }, timed_rounds);
+
+		INFO("idle " << cheapest[0] << " ms, stalled " << cheapest[1] << " ms");
+		CHECK(calls == timed_rounds);
+		CHECK(cheapest[1] < std::chrono::duration<double, std::milli>(stall).count());
+	};
+
+	TEST_CASE("a call that always takes a while is timed at no less than that")
+	{
+		const std::vector<double> cheapest = CheapestMs({ []() { std::this_thread::sleep_for(stall); } }, timed_rounds);
+
+		CHECK(cheapest[0] >= std::chrono::duration<double, std::milli>(stall).count());
 	};
 
 	#pragma endregion
