@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -257,6 +258,13 @@ namespace
 		return Read(output, true).value_or("");
 	};
 
+	bool IsConsole(HWND window)
+	{
+		std::array<wchar_t, class_capacity> name{ };
+
+		return GetClassNameW(window, name.data(), int(name.size())) > 0 && std::wstring_view(name.data()) == console_class;
+	};
+
 	std::wstring UniqueName()
 	{
 		return L"Loom Process Tests " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(made++);
@@ -411,11 +419,8 @@ namespace
 			EnumDesktopWindows(handle, [](HWND window, LPARAM parameter) -> BOOL
 			{
 				Search& search = *reinterpret_cast<Search*>(parameter);
-				std::array<wchar_t, class_capacity> name{ };
 
-				const bool console = GetClassNameW(window, name.data(), int(name.size())) > 0 && std::wstring_view(name.data()) == console_class;
-
-				if (console && (!search.visibleOnly || IsWindowVisible(window)))
+				if (IsConsole(window) && (!search.visibleOnly || IsWindowVisible(window)))
 					search.found++;
 
 				return TRUE;
@@ -441,6 +446,81 @@ namespace
 
 		std::wstring name;
 		HDESK handle = nullptr;
+	};
+
+	struct ConsoleShows final
+	{
+		explicit ConsoleShows(HDESK desktop)
+		{
+			std::promise<DWORD> announce;
+			std::future<DWORD> announced = announce.get_future();
+
+			watcher = std::thread([this, desktop, announce = std::move(announce)]() mutable { Watch(desktop, std::move(announce)); });
+			thread = announced.get();
+		};
+
+		~ConsoleShows()
+		{
+			if (thread != 0)
+				PostThreadMessageW(thread, WM_QUIT, 0, 0);
+
+			watcher.join();
+		};
+
+		ConsoleShows(const ConsoleShows&) = delete;
+		ConsoleShows& operator=(const ConsoleShows&) = delete;
+
+		size_t Count() const
+		{
+			return count.load();
+		};
+
+		std::atomic<size_t> count = 0;
+		std::thread watcher;
+		DWORD thread = 0;
+
+	private:
+		static inline thread_local ConsoleShows* t_watching = nullptr;
+
+		void Watch(
+			HDESK desktop,
+			std::promise<DWORD> announce)
+		{
+			MSG message;
+			PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+			const HWINEVENTHOOK hook = SetThreadDesktop(desktop)
+				? SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, &ConsoleShows::OnShow, 0, 0, WINEVENT_OUTOFCONTEXT)
+				: nullptr;
+
+			t_watching = this;
+			announce.set_value(hook != nullptr ? GetCurrentThreadId() : 0);
+
+			if (hook == nullptr)
+				return;
+
+			while (GetMessageW(&message, nullptr, 0, 0) > 0)
+				DispatchMessageW(&message);
+
+			UnhookWinEvent(hook);
+			t_watching = nullptr;
+		};
+
+		static void CALLBACK OnShow(
+			HWINEVENTHOOK,
+			DWORD,
+			HWND window,
+			LONG object,
+			LONG child,
+			DWORD,
+			DWORD)
+		{
+			if (t_watching != nullptr
+				&& object == OBJID_WINDOW
+				&& child == CHILDID_SELF
+				&& IsConsole(window))
+				t_watching->count++;
+		};
 	};
 
 	struct Record final
@@ -1034,6 +1114,9 @@ TEST_SUITE("Loom Process")
 
 		REQUIRE(child.started);
 
+		const ConsoleShows shows(desktop.handle);
+		REQUIRE(shows.thread != 0);
+
 		const Process::ConsoleGuard guard(child.launched.job, desktop.handle);
 
 		for (size_t opened = 1; opened <= guarded_consoles; opened++)
@@ -1041,6 +1124,7 @@ TEST_SUITE("Loom Process")
 			REQUIRE(Process::WriteAll(child.launched.input, "\n"));
 			REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);
 			REQUIRE(Eventually([&desktop, opened]() { return desktop.Consoles(false) == opened; }));
+			REQUIRE(Eventually([&shows, opened]() { return shows.Count() >= opened; }));
 
 			CHECK(Eventually([&desktop]() { return desktop.Consoles(true) == 0; }));
 			CHECK(desktop.StaysHidden());
