@@ -620,6 +620,12 @@ TEST_SUITE("AudioGuard")
 		if (!HearableAudio())
 			return;
 
+		if (Loom::Testing::MutedFromOutside(PlayerPath()))
+		{
+			MESSAGE("A guard outside this process mutes what it starts, as in a Corrin Code task, so this test is skipped.");
+			return;
+		}
+
 		const Scene scene;
 		REQUIRE(scene.job != nullptr);
 
