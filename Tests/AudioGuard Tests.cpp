@@ -3,6 +3,7 @@
 #include "AudioGuard.h"
 #include "Text.h"
 #include "Testing/Load.h"
+#include "Testing/OuterMute.h"
 #include "Testing/TempFolder.h"
 
 #include <chrono>
@@ -278,17 +279,32 @@ namespace
 
 		return probe.Started() && probe.Wait().value_or(audio_error) != audio_error;
 	};
+
+	// The audio tests check a player is heard, which a mute from outside, as in a Corrin Code task, would defeat.
+	bool HearableAudio()
+	{
+		if (!AudioAvailable())
+		{
+			MESSAGE("No audio device, so the AudioGuard tests are skipped.");
+			return false;
+		}
+
+		if (Loom::Testing::MutedFromOutside(PlayerPath()))
+		{
+			MESSAGE("This process tree is muted from outside, as in a Corrin Code task, so this AudioGuard test is skipped.");
+			return false;
+		}
+
+		return true;
+	};
 };
 
 TEST_SUITE("AudioGuard")
 {
 	TEST_CASE("AudioGuard mutes a process in its job and unmutes it when destroyed")
 	{
-		if (!AudioAvailable())
-		{
-			MESSAGE("No audio device, so the AudioGuard tests are skipped.");
+		if (!HearableAudio())
 			return;
-		}
 
 		const Scene scene;
 		REQUIRE(scene.job != nullptr);
@@ -309,7 +325,7 @@ TEST_SUITE("AudioGuard")
 
 	TEST_CASE("AudioGuard leaves processes outside its job and exempt ones heard")
 	{
-		if (!AudioAvailable())
+		if (!HearableAudio())
 			return;
 
 		const Scene scene;
@@ -330,7 +346,7 @@ TEST_SUITE("AudioGuard")
 
 	TEST_CASE("AudioGuard does not leave a mute behind for the next run of the same exe")
 	{
-		if (!AudioAvailable())
+		if (!HearableAudio())
 			return;
 
 		const Scene scene;
@@ -354,7 +370,7 @@ TEST_SUITE("AudioGuard")
 
 	TEST_CASE("AudioGuard undoes a mute a crashed guard left in its ledger")
 	{
-		if (!AudioAvailable())
+		if (!HearableAudio())
 			return;
 
 		const Scene scene;
@@ -387,7 +403,7 @@ TEST_SUITE("AudioGuard")
 
 	TEST_CASE("AudioGuard keeps its mute off a same exe process outside its job started as its own ends")
 	{
-		if (!AudioAvailable())
+		if (!HearableAudio())
 			return;
 
 		const Scene scene;
@@ -420,7 +436,7 @@ TEST_SUITE("AudioGuard")
 
 	TEST_CASE("AudioGuard leaves a mute the user sets on a process outside its job")
 	{
-		if (!AudioAvailable())
+		if (!HearableAudio())
 			return;
 
 		const Scene scene;
@@ -441,7 +457,7 @@ TEST_SUITE("AudioGuard")
 
 	TEST_CASE("AudioGuard undoes a crashed guard's mute in every session of that exe")
 	{
-		if (!AudioAvailable())
+		if (!HearableAudio())
 			return;
 
 		const Scene scene;
@@ -471,5 +487,28 @@ TEST_SUITE("AudioGuard")
 		const Guard guard(scene.job);
 
 		CHECK(WaitFor([&first, &second]() { return first.IsHeard() && second.IsHeard(); }));
+	}
+
+	TEST_CASE("MutedFromOutside sees a guard muting the job its probe runs in")
+	{
+		if (!AudioAvailable())
+			return;
+
+		const Scene scene;
+		REQUIRE(scene.job != nullptr);
+		const Guard guard(scene.job);
+
+		CHECK(Loom::Testing::MutedFromOutside(PlayerPath(), scene.job));
+	}
+
+	TEST_CASE("MutedFromOutside hears a probe nothing mutes")
+	{
+		if (!HearableAudio())
+			return;
+
+		const Scene scene;
+		REQUIRE(scene.job != nullptr);
+
+		CHECK_FALSE(Loom::Testing::MutedFromOutside(PlayerPath(), scene.job));
 	}
 };
