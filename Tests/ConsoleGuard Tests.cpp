@@ -338,7 +338,11 @@ namespace
 			return desktop && job && other;
 		};
 
-		DWORD Launch(const std::wstring& line, DWORD flags, bool inJob) const
+		DWORD Launch(
+			const std::wstring& line,
+			DWORD flags,
+			bool inJob,
+			const Loom::Process::Marker* marker = nullptr) const
 		{
 			std::wstring command = line;
 			std::wstring desktopName = name;
@@ -352,7 +356,8 @@ namespace
 			if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags | CREATE_SUSPENDED, nullptr, nullptr, &startup, &information))
 				return 0;
 
-			const bool ok = AssignProcessToJobObject(inJob ? job : other, information.hProcess) != FALSE;
+			const bool ok = (marker == nullptr || Loom::Process::SetMarker(information.hProcess, *marker))
+				&& AssignProcessToJobObject(inJob ? job : other, information.hProcess);
 
 			if (ok)
 				ResumeThread(information.hThread);
@@ -1025,7 +1030,7 @@ TEST_CASE("A ConsoleGuard hides the console window of a process an agent started
 	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
 	REQUIRE_MESSAGE(agent.started, agent.error);
 
-	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, { }, agent.launched.marker);
 	const Escapee escapee(EscapeFrom(scene, agent.launched.process, stays_open, DETACHED_PROCESS));
 	REQUIRE(escapee.process);
 	REQUIRE(Eventually([&scene]() { return !scene.Windows(console_class).empty(); }));
@@ -1043,7 +1048,7 @@ TEST_CASE("A ConsoleGuard leaves the console window of a process started outside
 	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
 	REQUIRE_MESSAGE(agent.started, agent.error);
 
-	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, { }, agent.launched.marker);
 	const Escapee stranger(EscapeFrom(scene, GetCurrentProcess(), stays_open, DETACHED_PROCESS));
 	REQUIRE(stranger.process);
 	REQUIRE(Eventually([&scene]() { return ConsoleVisible(scene); }));
@@ -1065,7 +1070,7 @@ TEST_CASE("A process an agent started outside its job ends when the agent's job 
 	REQUIRE(escapee.process);
 
 	{
-		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, { }, agent.launched.marker);
 
 		CHECK(Eventually([&escapee, &agent]() { return escapee.InJob(agent.launched.job); }));
 		TerminateJobObject(agent.launched.job, ended_code);
@@ -1090,13 +1095,33 @@ TEST_CASE("A process an agent started through WMI is taken into its job and ends
 	REQUIRE(escapee.process);
 
 	{
-		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, { }, agent.launched.marker);
 
 		CHECK(Eventually([&escapee, &agent]() { return escapee.InJob(agent.launched.job); }));
 		TerminateJobObject(agent.launched.job, ended_code);
 	}
 
 	CHECK(escapee.Ends());
+};
+
+TEST_CASE("A ConsoleGuard leaves alone the launch a member inherited its marker from outside the job")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent outsider(scene, test_executable, { "--fake-console", "idle" });
+	REQUIRE_MESSAGE(outsider.started, outsider.error);
+
+	REQUIRE(scene.Launch(L"\"" + test_executable.wstring() + L"\" --fake-console idle", DETACHED_PROCESS, true, &outsider.launched.marker));
+
+	{
+		const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+		std::this_thread::sleep_for(settle);
+	}
+
+	BOOL inside = FALSE;
+	CHECK(WaitForSingleObject(outsider.launched.process, 0) == WAIT_TIMEOUT);
+	CHECK((IsProcessInJob(outsider.launched.process, scene.job, &inside) && !inside));
 };
 
 #pragma endregion

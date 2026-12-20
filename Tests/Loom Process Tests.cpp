@@ -1243,7 +1243,7 @@ TEST_SUITE("Loom Process")
 		const ConsoleShows shows(desktop.handle);
 		REQUIRE(shows.thread != 0);
 
-		const Process::ConsoleGuard guard(child.launched.job, desktop.handle);
+		const Process::ConsoleGuard guard(child.launched.job, desktop.handle, { }, { }, child.launched.marker);
 
 		for (size_t opened = 1; opened <= guarded_consoles; opened++)
 		{
@@ -1268,7 +1268,7 @@ TEST_SUITE("Loom Process")
 		REQUIRE(guarded.started);
 		REQUIRE(other.started);
 
-		const Process::ConsoleGuard guard(guarded.launched.job, desktop.handle);
+		const Process::ConsoleGuard guard(guarded.launched.job, desktop.handle, { }, { }, guarded.launched.marker);
 
 		REQUIRE(Process::WriteAll(other.launched.input, "\n"));
 		REQUIRE(IdIn(ReadLine(other.launched.output)) != 0);
@@ -1289,7 +1289,7 @@ TEST_SUITE("Loom Process")
 		REQUIRE(child.started);
 
 		{
-			const Process::ConsoleGuard guard(child.launched.job, desktop.handle);
+			const Process::ConsoleGuard guard(child.launched.job, desktop.handle, { }, { }, child.launched.marker);
 
 			REQUIRE(Process::WriteAll(child.launched.input, "\n"));
 			REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);

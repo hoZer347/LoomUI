@@ -702,6 +702,9 @@ namespace Loom
 			&& GetLastError() != ERROR_MORE_DATA)
 			return;
 
+		std::vector<Process::Marker> found;
+		std::vector<std::pair<uint32_t, int64_t>> members;
+
 		for (DWORD index = 0; index < list.NumberOfProcessIdsInList; index++)
 		{
 			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)list.ProcessIdList[index]);
@@ -712,12 +715,24 @@ namespace Loom
 			BOOL inside = FALSE;
 			const bool member = IsProcessInJob(process, (HANDLE)m_job, &inside) && inside;
 			const std::optional<Process::Marker> marker = member ? Process::MarkerOfProcess(process) : std::nullopt;
+
+			if (member)
+				members.emplace_back((uint32_t)list.ProcessIdList[index], Process::StartTime(process));
+
 			CloseHandle(process);
 
-			if (marker && !Learned(*marker))
+			if (marker)
+				found.push_back(*marker);
+		};
+
+		for (const Process::Marker& marker : found)
+		{
+			const bool inner = std::ranges::find(members, std::make_pair(marker.launcher, marker.launcherStart)) != members.end();
+
+			if (inner && !Learned(marker))
 			{
 				const std::lock_guard lock(m_mutex);
-				m_markers.push_back(*marker);
+				m_markers.push_back(marker);
 			};
 		};
 	};

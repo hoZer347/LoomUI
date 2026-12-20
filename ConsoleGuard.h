@@ -19,7 +19,8 @@ namespace Loom
 	{
 	public:
 		// Hides what the job's processes open, and what any process of the same launch opens outside the job.
-		// The launch is learned from the job's members, or given as marker. A contained process outside the
+		// The launch is given as marker, and a launch made from a process inside the job is learned from its
+		// members. A marker whose launcher is outside the job is never learned. A contained process outside the
 		// job joins it, or is kept to be ended. shown claims processes a user is meant to see. log gets one
 		// line for each process adopted and each window hidden, from any thread.
 		explicit ConsoleGuard(
