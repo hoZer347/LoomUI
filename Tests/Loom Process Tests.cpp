@@ -82,6 +82,24 @@ namespace
 
 		return line + L" " + hang_argument;
 	};
+
+	std::wstring ChainCommand(const std::vector<std::wstring>& targets)
+	{
+		if (targets.empty())
+			return HangCommand();
+
+		std::wstring line;
+		Process::AppendQuoted(line, test_executable.wstring());
+		line += L" --process-child chain";
+
+		for (const std::wstring& target : targets)
+		{
+			line += L' ';
+			Process::AppendQuoted(line, target);
+		};
+
+		return line;
+	};
 };
 
 // --process-child <kind> <target> [extra...], telling what it found to the file target, or to its output for -.
@@ -124,6 +142,18 @@ int ProcessChild(int count, char** arguments)
 	if (kind == "spawn")
 	{
 		Tell(target, std::to_string(Start(HangCommand(), CREATE_NO_WINDOW)));
+		std::this_thread::sleep_for(child_hang);
+		return 0;
+	};
+
+	if (kind == "chain")
+	{
+		std::vector<std::wstring> rest;
+
+		for (int argument = first_extra; argument < count; argument++)
+			rest.push_back(std::filesystem::path(arguments[argument]).wstring());
+
+		Tell(target, std::to_string(Start(ChainCommand(rest), CREATE_NO_WINDOW)));
 		std::this_thread::sleep_for(child_hang);
 		return 0;
 	};
@@ -825,6 +855,92 @@ TEST_SUITE("Loom Process")
 
 		CHECK(child.Ends());
 		CHECK(grandchild.Ends(wait_limit_ms));
+	};
+
+	TEST_CASE("adopting a job takes in every process its members started that got out, however deep, and closing it then ends them")
+	{
+		const Record childRecord;
+		const Record grandchildRecord;
+		const Descendant parent(Start(ChainCommand({ childRecord.path.wstring(), grandchildRecord.path.wstring() }), CREATE_NO_WINDOW), Process::StartTime(GetCurrentProcess()));
+
+		REQUIRE(parent.ours);
+
+		const Descendant child(IdIn(childRecord.FirstLine()), Process::StartTime(parent.handle));
+		const Descendant grandchild(IdIn(grandchildRecord.FirstLine()), Process::StartTime(child.handle));
+
+		REQUIRE(child.ours);
+		REQUIRE(grandchild.ours);
+
+		HANDLE job = CreateJobObjectW(nullptr, nullptr);
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{ };
+		limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+		REQUIRE(job != nullptr);
+		REQUIRE(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
+
+		const HANDLE assignable = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, GetProcessId(parent.handle));
+
+		REQUIRE(assignable != nullptr);
+		REQUIRE(AssignProcessToJobObject(job, assignable));
+		CloseHandle(assignable);
+
+		REQUIRE(parent.In(job));
+		REQUIRE_FALSE(child.In(job));
+		REQUIRE_FALSE(grandchild.In(job));
+
+		const std::vector<Process::Member> members = Process::Adopt(job);
+
+		CHECK(child.In(job));
+		CHECK(grandchild.In(job));
+		REQUIRE(members.size() == 3);
+
+		for (const Descendant* const descendant : { &parent, &child, &grandchild })
+		{
+			const uint32_t id = GetProcessId(descendant->handle);
+			const auto member = std::ranges::find(members, id, &Process::Member::id);
+
+			REQUIRE(member != members.end());
+			CHECK(member->startTime == Process::StartTime(descendant->handle));
+			CHECK(member->name == test_executable.filename().wstring());
+		};
+
+		CloseHandle(job);
+
+		CHECK(parent.Ends(wait_limit_ms));
+		CHECK(child.Ends(wait_limit_ms));
+		CHECK(grandchild.Ends(wait_limit_ms));
+	};
+
+	TEST_CASE("adopting a job leaves out a process no member started, and a job with none gives none")
+	{
+		const int64_t since = Process::StartTime(GetCurrentProcess());
+		const Descendant member(Start(HangCommand(), CREATE_NO_WINDOW), since);
+		const Descendant stranger(Start(HangCommand(), CREATE_NO_WINDOW), since);
+
+		REQUIRE(member.ours);
+		REQUIRE(stranger.ours);
+
+		const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+		const HANDLE empty = CreateJobObjectW(nullptr, nullptr);
+
+		REQUIRE(job != nullptr);
+		REQUIRE(empty != nullptr);
+
+		const HANDLE assignable = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, GetProcessId(member.handle));
+
+		REQUIRE(assignable != nullptr);
+		REQUIRE(AssignProcessToJobObject(job, assignable));
+		CloseHandle(assignable);
+
+		const std::vector<Process::Member> members = Process::Adopt(job);
+
+		REQUIRE(members.size() == 1);
+		CHECK(members.front().id == GetProcessId(member.handle));
+		CHECK_FALSE(stranger.In(job));
+		CHECK(Process::Adopt(empty).empty());
+
+		CloseHandle(empty);
+		CloseHandle(job);
 	};
 
 	TEST_CASE("launches on many threads at once each read only their own output to its end")

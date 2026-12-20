@@ -91,5 +91,18 @@ namespace Loom
 
 		// Ends the process with this id and start time, and waits briefly for it to go.
 		static void Terminate(uint32_t id, int64_t startTime);
+
+		// A process in a job: its id, start time and executable name.
+		struct Member
+		{
+			uint32_t id = 0;
+			int64_t startTime = 0;
+			std::wstring name;
+		};
+
+		// Takes into the job each process whose parent is in it and started before it, however it got out
+		// (a packaged app such as the Store's pwsh starts outside its caller's job), until none is left,
+		// then returns the job's processes. A console's own conhost.exe is left out.
+		static std::vector<Member> Adopt(void* job);
 	};
 };

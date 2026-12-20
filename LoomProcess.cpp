@@ -6,11 +6,13 @@
 #include <array>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
 #include <winternl.h>
+#include <TlHelp32.h>
 
 
 namespace Loom
@@ -25,6 +27,9 @@ namespace Loom
 		constexpr LONG length_mismatch = (LONG)0xC0000004;
 		constexpr const wchar_t* ntdll_name = L"ntdll.dll";
 		constexpr const char* query_name = "NtQuerySystemInformation";
+		constexpr DWORD member_listing_size = 64;
+		constexpr const wchar_t* console_host = L"conhost.exe";
+		constexpr DWORD adopt_rights = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
 
 		using QuerySystem = LONG (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 
@@ -92,6 +97,97 @@ namespace Loom
 			CloseHandle(process);
 
 			return same;
+		};
+
+		// The ids of the processes in the job, from a buffer that grows until they all fit.
+		std::vector<DWORD> JobIds(HANDLE job)
+		{
+			std::vector<char> buffer;
+
+			for (DWORD capacity = member_listing_size; ; capacity *= 2)
+			{
+				buffer.assign(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + capacity * sizeof(ULONG_PTR), 0);
+
+				if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, buffer.data(), (DWORD)buffer.size(), nullptr))
+					break;
+
+				if (GetLastError() != ERROR_MORE_DATA)
+					return { };
+			};
+
+			const auto& list = *(const JOBOBJECT_BASIC_PROCESS_ID_LIST*)buffer.data();
+			std::vector<DWORD> ids;
+
+			for (DWORD index = 0; index < list.NumberOfProcessIdsInList; index++)
+				ids.push_back((DWORD)list.ProcessIdList[index]);
+
+			return ids;
+		};
+
+		// The executable's file name, or empty if it cannot be read.
+		std::wstring ImageName(HANDLE process)
+		{
+			std::wstring path(MAX_PATH, L'\0');
+			DWORD size = (DWORD)path.size();
+
+			while (!QueryFullProcessImageNameW(process, 0, path.data(), &size))
+			{
+				if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+					return { };
+
+				path.resize(path.size() * 2);
+				size = (DWORD)path.size();
+			};
+
+			path.resize(size);
+
+			return std::filesystem::path(path).filename().wstring();
+		};
+
+		// Each process in the system by id, with its parent's id and its executable name.
+		std::unordered_map<DWORD, std::pair<DWORD, std::wstring>> SystemParents()
+		{
+			std::unordered_map<DWORD, std::pair<DWORD, std::wstring>> parents;
+			const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+
+			if (snapshot == INVALID_HANDLE_VALUE)
+				return parents;
+
+			PROCESSENTRY32W entry{ };
+			entry.dwSize = sizeof(entry);
+
+			for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
+				parents[entry.th32ProcessID] = { entry.th32ParentProcessID, entry.szExeFile };
+
+			CloseHandle(snapshot);
+
+			return parents;
+		};
+
+		// The job's processes with their start times, those it cannot open left out.
+		std::vector<Process::Member> JobMembers(
+			HANDLE job,
+			const std::unordered_map<DWORD, std::pair<DWORD, std::wstring>>& system)
+		{
+			std::vector<Process::Member> members;
+
+			for (const DWORD id : JobIds(job))
+			{
+				const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+
+				if (process == nullptr)
+					continue;
+
+				const auto found = system.find(id);
+				const int64_t start = Process::StartTime(process);
+
+				if (start != 0)
+					members.push_back({ id, start, found != system.end() ? found->second.second : ImageName(process) });
+
+				CloseHandle(process);
+			};
+
+			return members;
 		};
 
 		bool CreateHidden(
@@ -247,6 +343,54 @@ namespace Loom
 			WaitForSingleObject(process, exit_wait_ms);
 
 		CloseHandle(process);
+	};
+
+	std::vector<Process::Member> Process::Adopt(void* job)
+	{
+		const std::unordered_map<DWORD, std::pair<DWORD, std::wstring>> system = SystemParents();
+		std::unordered_set<DWORD> refused;
+
+		while (true)
+		{
+			const std::vector<Member> members = JobMembers(job, system);
+			std::unordered_map<DWORD, int64_t> starts;
+
+			for (const Member& member : members)
+				starts[member.id] = member.startTime;
+
+			bool adopted = false;
+
+			for (const auto& [id, entry] : system)
+			{
+				const auto parent = starts.find(entry.first);
+
+				if (parent == starts.end()
+					|| starts.contains(id)
+					|| refused.contains(id)
+					|| _wcsicmp(entry.second.c_str(), console_host) == 0)
+					continue;
+
+				const HANDLE process = OpenProcess(adopt_rights, FALSE, id);
+
+				if (process == nullptr)
+				{
+					refused.insert(id);
+					continue;
+				};
+
+				const int64_t start = StartTime(process);
+
+				if (start != 0 && parent->second <= start && AssignProcessToJobObject(job, process))
+					adopted = true;
+				else
+					refused.insert(id);
+
+				CloseHandle(process);
+			};
+
+			if (!adopted)
+				return members;
+		};
 	};
 
 	bool Process::WriteAll(void* file, std::string_view line)
