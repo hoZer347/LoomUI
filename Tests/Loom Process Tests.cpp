@@ -47,6 +47,7 @@ namespace
 	constexpr std::string_view to_output = "-";
 	constexpr const wchar_t* console_command = L"conhost.exe cmd.exe /c ping -n 20 127.0.0.1 >nul";
 	constexpr const wchar_t* hang_argument = L"--hang";
+	constexpr const wchar_t* console_host_name = L"conhost.exe";
 
 	void Tell(const std::string& target, const std::string& text)
 	{
@@ -57,6 +58,15 @@ namespace
 		};
 
 		Loom::Files::AppendWhole(target, text + "\n");
+	};
+
+	// A console member's host can join the job a moment after its member does, so counts leave it out.
+	size_t Started(const std::vector<Process::Member>& members)
+	{
+		return (size_t)std::ranges::count_if(members, [](const Process::Member& member)
+		{
+			return _wcsicmp(member.name.c_str(), console_host_name) != 0;
+		});
 	};
 
 	DWORD Start(std::wstring command, DWORD flags)
@@ -892,7 +902,7 @@ TEST_SUITE("Loom Process")
 
 		CHECK(child.In(job));
 		CHECK(grandchild.In(job));
-		REQUIRE(members.size() == 3);
+		REQUIRE(Started(members) == 3);
 
 		for (const Descendant* const descendant : { &parent, &child, &grandchild })
 		{
@@ -934,8 +944,8 @@ TEST_SUITE("Loom Process")
 
 		const std::vector<Process::Member> members = Process::Adopt(job);
 
-		REQUIRE(members.size() == 1);
-		CHECK(members.front().id == GetProcessId(member.handle));
+		REQUIRE(Started(members) == 1);
+		CHECK(std::ranges::find(members, GetProcessId(member.handle), &Process::Member::id) != members.end());
 		CHECK_FALSE(stranger.In(job));
 		CHECK(Process::Adopt(empty).empty());
 
