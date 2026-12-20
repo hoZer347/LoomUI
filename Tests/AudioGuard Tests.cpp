@@ -394,7 +394,16 @@ namespace
 			return false;
 		}
 
-		if (Loom::Testing::MutedFromOutside(PlayerPath()))
+		static const bool muted = []()
+		{
+			const Player probe(long_play_ms, nullptr);
+
+			return probe.Started()
+				&& WaitFor([&probe]() { return probe.HasSession(); })
+				&& !HoldsFor([&probe]() { return probe.IsHeard(); });
+		}();
+
+		if (muted)
 		{
 			MESSAGE("This process tree is muted from outside, as in a Corrin Code task, so this AudioGuard test is skipped.");
 			return false;
