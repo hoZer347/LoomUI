@@ -36,6 +36,8 @@ namespace
 	constexpr const wchar_t* ledger_relative = L"Corrin Code\\audio-mutes.json";
 	constexpr const wchar_t* crashed_player_name = L"Crashed Player.exe";
 	constexpr const char* crash_session = "left by a crash";
+	constexpr const wchar_t* raced_player_name = L"Raced Player.exe";
+	constexpr int race_rounds = 5;
 	constexpr DWORD long_play_ms = 60000;
 	constexpr DWORD short_play_ms = 4000;
 	constexpr DWORD probe_play_ms = 300;
@@ -270,6 +272,8 @@ namespace
 	// Silent Player needs a render device; a machine with none cannot run these tests.
 	bool AudioAvailable()
 	{
+		REQUIRE(std::filesystem::exists(PlayerPath()));
+
 		const Player probe(probe_play_ms, nullptr);
 
 		return probe.Started() && probe.Wait().value_or(audio_error) != audio_error;
@@ -379,5 +383,93 @@ TEST_SUITE("AudioGuard")
 
 		CHECK(WaitFor([&leftover]() { return leftover.IsHeard(); }));
 		CHECK(WaitFor([&scene]() { return !std::filesystem::exists(scene.Ledger()); }));
+	}
+
+	TEST_CASE("AudioGuard keeps its mute off a same exe process outside its job started as its own ends")
+	{
+		if (!AudioAvailable())
+			return;
+
+		const Scene scene;
+		REQUIRE(scene.job != nullptr);
+
+		const std::filesystem::path exe = scene.folder.folder / raced_player_name;
+		std::filesystem::copy_file(PlayerPath(), exe);
+
+		const Guard guard(scene.job);
+
+		for (int round = 0; round < race_rounds; round++)
+		{
+			CAPTURE(round);
+
+			std::optional<Player> guarded;
+			guarded.emplace(long_play_ms, scene.job, exe);
+			REQUIRE(guarded->Started());
+			REQUIRE(WaitFor([&guarded]() { return guarded->IsMuted(); }));
+
+			guarded.reset();
+
+			const Player outside(long_play_ms, nullptr, exe);
+			REQUIRE(outside.Started());
+			REQUIRE(WaitFor([&outside]() { return outside.HasSession(); }));
+
+			CHECK(WaitFor([&outside]() { return outside.IsHeard(); }));
+			CHECK(HoldsFor([&outside]() { return outside.IsHeard(); }));
+		}
+	}
+
+	TEST_CASE("AudioGuard leaves a mute the user sets on a process outside its job")
+	{
+		if (!AudioAvailable())
+			return;
+
+		const Scene scene;
+		REQUIRE(scene.job != nullptr);
+
+		const Guard guard(scene.job);
+		const Player guarded(long_play_ms, scene.job);
+		REQUIRE(guarded.Started());
+		REQUIRE(WaitFor([&guarded]() { return guarded.IsMuted(); }));
+
+		const Player outside(long_play_ms, nullptr);
+		REQUIRE(outside.Started());
+		REQUIRE(WaitFor([&outside]() { return outside.IsHeard(); }));
+
+		REQUIRE(MuteByHand(outside.pid));
+		CHECK(HoldsFor([&outside]() { return outside.IsMuted(); }));
+	}
+
+	TEST_CASE("AudioGuard undoes a crashed guard's mute in every session of that exe")
+	{
+		if (!AudioAvailable())
+			return;
+
+		const Scene scene;
+		REQUIRE(scene.job != nullptr);
+
+		const std::filesystem::path exe = scene.folder.folder / crashed_player_name;
+		std::filesystem::copy_file(PlayerPath(), exe);
+
+		DWORD crashed = 0;
+		{
+			const Player gone(probe_play_ms, nullptr, exe);
+			REQUIRE(gone.Started());
+			crashed = gone.pid;
+			CHECK(gone.Wait().has_value());
+		}
+
+		const Player first(long_play_ms, nullptr, exe);
+		const Player second(long_play_ms, nullptr, exe);
+		REQUIRE(first.Started());
+		REQUIRE(second.Started());
+		REQUIRE(WaitFor([&first, &second]() { return first.HasSession() && second.HasSession(); }));
+		REQUIRE(MuteByHand(first.pid));
+		REQUIRE(MuteByHand(second.pid));
+
+		scene.WriteLedger(ImagePath(first.process), crashed);
+
+		const Guard guard(scene.job);
+
+		CHECK(WaitFor([&first, &second]() { return first.IsHeard() && second.IsHeard(); }));
 	}
 };
