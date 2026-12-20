@@ -217,18 +217,46 @@ namespace Loom
 		};
 
 		bool CreateHidden(
-			const std::filesystem::path& executable, std::wstring& line, const std::filesystem::path& folder, PROCESS_INFORMATION& process)
+			const std::filesystem::path& executable, std::wstring& line, const std::filesystem::path& folder, PROCESS_INFORMATION& process, HANDLE job)
 		{
-			STARTUPINFOW startup{ };
-			startup.cb = sizeof(startup);
+			constexpr DWORD attribute_count = 1;
 
-			if (CreateProcessW(
-				executable.c_str(), line.data(), nullptr, nullptr, FALSE,
-				CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, nullptr, folder.empty() ? nullptr : folder.c_str(), &startup, &process))
-				return true;
+			SIZE_T attributeSize = 0;
+			InitializeProcThreadAttributeList(nullptr, attribute_count, 0, &attributeSize);
+			std::vector<char> attributes(attributeSize);
 
-			return GetLastError() == ERROR_ACCESS_DENIED && CreateProcessW(
-				executable.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, folder.empty() ? nullptr : folder.c_str(), &startup, &process);
+			STARTUPINFOEXW startup{ };
+			startup.StartupInfo.cb = job != nullptr ? sizeof(startup) : sizeof(startup.StartupInfo);
+
+			DWORD flags = CREATE_NO_WINDOW;
+
+			if (job != nullptr)
+			{
+				startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attributes.data();
+
+				if (!InitializeProcThreadAttributeList(startup.lpAttributeList, attribute_count, 0, &attributeSize)
+					|| !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof(HANDLE), nullptr, nullptr))
+					return false;
+
+				flags |= EXTENDED_STARTUPINFO_PRESENT;
+			};
+
+			const auto create = [&](DWORD extra)
+			{
+				return CreateProcessW(
+					executable.c_str(), line.data(), nullptr, nullptr, FALSE,
+					flags | extra, nullptr, folder.empty() ? nullptr : folder.c_str(), &startup.StartupInfo, &process) != FALSE;
+			};
+
+			const bool started = create(CREATE_BREAKAWAY_FROM_JOB) || (GetLastError() == ERROR_ACCESS_DENIED && create(0));
+			const DWORD startError = GetLastError();
+
+			if (job != nullptr)
+				DeleteProcThreadAttributeList(startup.lpAttributeList);
+
+			SetLastError(startError);
+
+			return started;
 		};
 
 		bool CreateAs(
@@ -784,8 +812,15 @@ namespace Loom
 		const std::filesystem::path& workingDirectory,
 		void*& process,
 		std::string& error,
-		const Logon* logon)
+		const Logon* logon,
+		void* job)
 	{
+		if (logon != nullptr && job != nullptr)
+		{
+			error = "a job cannot be given with another account";
+			return false;
+		};
+
 		std::wstring line;
 		AppendQuoted(line, executable.wstring());
 
@@ -799,7 +834,7 @@ namespace Loom
 
 		const bool created = logon != nullptr
 			? CreateAs(*logon, executable, line, workingDirectory, started)
-			: CreateHidden(executable, line, workingDirectory, started);
+			: CreateHidden(executable, line, workingDirectory, started, job);
 
 		if (!created)
 		{
@@ -819,7 +854,8 @@ namespace Loom
 		const std::filesystem::path& workingDirectory,
 		Launched& launched,
 		std::string& error,
-		const std::wstring& desktop)
+		const std::wstring& desktop,
+		void* extraJob)
 	{
 		SECURITY_ATTRIBUTES inherit{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
 
@@ -885,8 +921,12 @@ namespace Loom
 		UpdateProcThreadAttribute(
 			startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
 			inherited.data(), sizeof(HANDLE) * inherited.size(), nullptr, nullptr);
+		std::array<HANDLE, 2> jobs = { (HANDLE)extraJob, job };
+		const size_t firstJob = extraJob != nullptr ? 0 : 1;
+
 		UpdateProcThreadAttribute(
-			startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof(HANDLE), nullptr, nullptr);
+			startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+			jobs.data() + firstJob, sizeof(HANDLE) * (jobs.size() - firstJob), nullptr, nullptr);
 
 		std::wstring line;
 		AppendQuoted(line, executable.wstring());

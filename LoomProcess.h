@@ -54,14 +54,16 @@ namespace Loom
 		static bool WriteAll(void* file, std::string_view line);
 
 		// Starts the executable hidden in a job that kills it on close, with its input and output
-		// (and error) on pipes. A desktop name puts it on that desktop. On failure error says why.
+		// (and error) on pipes. A desktop name puts it on that desktop. An extra job also holds the child
+		// from its first instruction, as the parent of the job that kills it. On failure error says why.
 		static bool Launch(
 			const std::filesystem::path& executable,
 			const std::vector<std::string>& arguments,
 			const std::filesystem::path& workingDirectory,
 			Launched& launched,
 			std::string& error,
-			const std::wstring& desktop = {});
+			const std::wstring& desktop = {},
+			void* extraJob = nullptr);
 
 		// Another account to start a child as, with its profile loaded.
 		struct Logon final
@@ -80,6 +82,7 @@ namespace Loom
 
 		// Starts the executable hidden and outside any job the caller runs in, if that job lets it.
 		// With a logon it starts as that account, hidden, through the secondary logon service.
+		// A job, without a logon, holds the child from its first instruction.
 		// process is the child's handle, which the caller closes. On failure error says why.
 		static bool StartDetached(
 			const std::filesystem::path& executable,
@@ -87,7 +90,8 @@ namespace Loom
 			const std::filesystem::path& workingDirectory,
 			void*& process,
 			std::string& error,
-			const Logon* logon = nullptr);
+			const Logon* logon = nullptr,
+			void* job = nullptr);
 
 		// How CommandLineToArgvW reads an argument back.
 		static void AppendQuoted(std::wstring& line, const std::wstring& argument);
