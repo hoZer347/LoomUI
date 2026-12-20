@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,10 +35,26 @@ namespace Loom
 		constexpr const wchar_t* console_host = L"conhost.exe";
 		constexpr DWORD adopt_rights = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
 
+		constexpr size_t create_time_offset = 24;
+
 		using QuerySystem = LONG (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 
-		// Reads the threads of the wanted processes from one system listing. False if it cannot be read.
-		bool ThreadCounts(const std::vector<DWORD>& wanted, std::unordered_map<DWORD, size_t>& counts)
+		std::wstring ImageOf(const SYSTEM_PROCESS_INFORMATION& entry)
+		{
+			return entry.ImageName.Buffer == nullptr ? std::wstring() : std::wstring(entry.ImageName.Buffer, entry.ImageName.Length / sizeof(wchar_t));
+		};
+
+		// The create time sits inside the entry's reserved bytes, which winternl.h does not name.
+		int64_t CreateTimeOf(const SYSTEM_PROCESS_INFORMATION& entry)
+		{
+			int64_t created = 0;
+			std::memcpy(&created, entry.Reserved1 + create_time_offset, sizeof(created));
+
+			return created;
+		};
+
+		// Reads every process in one system call into the buffer. False if it cannot be read.
+		bool ReadListing(std::vector<BYTE>& buffer)
 		{
 			const HMODULE library = GetModuleHandleW(ntdll_name);
 			const QuerySystem query = library == nullptr ? nullptr : (QuerySystem)GetProcAddress(library, query_name);
@@ -42,7 +62,7 @@ namespace Loom
 			if (query == nullptr)
 				return false;
 
-			std::vector<BYTE> buffer(listing_size);
+			buffer.resize(listing_size);
 
 			while (true)
 			{
@@ -55,11 +75,17 @@ namespace Loom
 					continue;
 				};
 
-				if (status < 0)
-					return false;
-
-				break;
+				return status >= 0;
 			};
+		};
+
+		// Reads the threads of the wanted processes from one system listing. False if it cannot be read.
+		bool ThreadCounts(const std::vector<DWORD>& wanted, std::unordered_map<DWORD, size_t>& counts)
+		{
+			std::vector<BYTE> buffer;
+
+			if (!ReadListing(buffer))
+				return false;
 
 			const BYTE* at = buffer.data();
 
@@ -230,6 +256,107 @@ namespace Loom
 				logon.user.c_str(), logon.domain.c_str(), logon.password.c_str(), LOGON_WITH_PROFILE,
 				executable.c_str(), line.data(), flags, environment, where, &startup, &process);
 		};
+
+		constexpr DWORD marker_magic = 0x4D4F4F4C;
+		constexpr BYTE marker_authority = 9;
+		constexpr BYTE marker_sub_authorities = 6;
+		constexpr DWORD marker_rights = SYNCHRONIZE;
+		constexpr DWORD sub_magic = 0;
+		constexpr DWORD sub_launcher = 1;
+		constexpr DWORD sub_start_high = 2;
+		constexpr DWORD sub_start_low = 3;
+		constexpr DWORD sub_sequence = 4;
+		constexpr DWORD sub_kind = 5;
+		constexpr int filetime_shift = 32;
+		constexpr size_t ace_room = sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE;
+		constexpr UINT hide_flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+
+		std::atomic<uint32_t> g_sequence = 0;
+
+		SID_IDENTIFIER_AUTHORITY MarkerAuthority()
+		{
+			return { { 0, 0, 0, 0, 0, marker_authority } };
+		};
+
+		bool IsMarkerSid(PSID sid)
+		{
+			if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) != marker_sub_authorities)
+				return false;
+
+			const SID_IDENTIFIER_AUTHORITY expected = MarkerAuthority();
+
+			return std::memcmp(GetSidIdentifierAuthority(sid), &expected, sizeof(expected)) == 0
+				&& *GetSidSubAuthority(sid, sub_magic) == marker_magic;
+		};
+
+		Process::Marker MarkerOfSid(PSID sid)
+		{
+			Process::Marker marker;
+			marker.launcher = *GetSidSubAuthority(sid, sub_launcher);
+			marker.launcherStart = (int64_t)(((uint64_t)*GetSidSubAuthority(sid, sub_start_high) << filetime_shift)
+				| *GetSidSubAuthority(sid, sub_start_low));
+			marker.sequence = *GetSidSubAuthority(sid, sub_sequence);
+			marker.kind = *GetSidSubAuthority(sid, sub_kind);
+
+			return marker;
+		};
+
+		bool BuildSid(const Process::Marker& marker, std::array<BYTE, SECURITY_MAX_SID_SIZE>& buffer)
+		{
+			SID_IDENTIFIER_AUTHORITY authority = MarkerAuthority();
+			const PSID sid = buffer.data();
+
+			if (!InitializeSid(sid, &authority, marker_sub_authorities))
+				return false;
+
+			*GetSidSubAuthority(sid, sub_magic) = marker_magic;
+			*GetSidSubAuthority(sid, sub_launcher) = marker.launcher;
+			*GetSidSubAuthority(sid, sub_start_high) = (DWORD)((uint64_t)marker.launcherStart >> filetime_shift);
+			*GetSidSubAuthority(sid, sub_start_low) = (DWORD)((uint64_t)marker.launcherStart);
+			*GetSidSubAuthority(sid, sub_sequence) = marker.sequence;
+			*GetSidSubAuthority(sid, sub_kind) = marker.kind;
+
+			return true;
+		};
+
+		bool IsMarkerAce(const ACCESS_ALLOWED_ACE& ace)
+		{
+			return ace.Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace.Mask == marker_rights && IsMarkerSid((PSID)&ace.SidStart);
+		};
+
+		bool ReadDefaultDacl(HANDLE token, std::vector<char>& buffer)
+		{
+			DWORD needed = 0;
+			GetTokenInformation(token, TokenDefaultDacl, nullptr, 0, &needed);
+
+			if (needed == 0)
+				return false;
+
+			buffer.resize(needed);
+
+			return GetTokenInformation(token, TokenDefaultDacl, buffer.data(), needed, &needed) != FALSE;
+		};
+
+		struct OrphanSearch
+		{
+			const std::unordered_set<DWORD>* orphans;
+			std::unordered_map<DWORD, int>* hidden;
+		};
+
+		BOOL CALLBACK HideOrphanWindow(HWND window, LPARAM state)
+		{
+			const OrphanSearch& search = *(const OrphanSearch*)state;
+			DWORD owner = 0;
+			GetWindowThreadProcessId(window, &owner);
+
+			if (IsWindowVisible(window) && search.orphans->contains(owner))
+			{
+				SetWindowPos(window, nullptr, 0, 0, 0, 0, hide_flags);
+				(*search.hidden)[owner]++;
+			};
+
+			return TRUE;
+		};
 	};
 
 	void Process::Logon::Wipe()
@@ -280,6 +407,31 @@ namespace Loom
 			CancelSynchronousIo(thread.native_handle());
 
 		thread.join();
+	};
+
+	std::vector<Process::Listed> Process::List()
+	{
+		std::vector<BYTE> buffer;
+		std::vector<Listed> listed;
+
+		if (!ReadListing(buffer))
+			return listed;
+
+		const BYTE* at = buffer.data();
+
+		while (true)
+		{
+			const SYSTEM_PROCESS_INFORMATION& entry = *(const SYSTEM_PROCESS_INFORMATION*)at;
+
+			listed.push_back({ (uint32_t)(ULONG_PTR)entry.UniqueProcessId, CreateTimeOf(entry), ImageOf(entry) });
+
+			if (entry.NextEntryOffset == 0)
+				break;
+
+			at += entry.NextEntryOffset;
+		};
+
+		return listed;
 	};
 
 	int64_t Process::StartTime(void* process)
@@ -391,6 +543,222 @@ namespace Loom
 			if (!adopted)
 				return members;
 		};
+	};
+
+	bool Process::SetMarker(void* process, const Marker& marker)
+	{
+		HANDLE token = nullptr;
+
+		if (!OpenProcessToken(process, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token))
+			return false;
+
+		std::array<BYTE, SECURITY_MAX_SID_SIZE> sid{ };
+		std::vector<char> current;
+		bool done = false;
+
+		if (BuildSid(marker, sid) && ReadDefaultDacl(token, current))
+		{
+			const PACL old = ((const TOKEN_DEFAULT_DACL*)current.data())->DefaultDacl;
+			ACL_SIZE_INFORMATION info{ };
+
+			if (old == nullptr || GetAclInformation(old, &info, sizeof(info), AclSizeInformation))
+			{
+				const size_t size = (old == nullptr ? sizeof(ACL) : info.AclBytesInUse) + 2 * ace_room;
+				std::vector<char> built(size);
+				const PACL acl = (PACL)built.data();
+				bool ready = InitializeAcl(acl, (DWORD)size, ACL_REVISION) != FALSE;
+
+				if (ready && old == nullptr)
+				{
+					std::array<BYTE, SECURITY_MAX_SID_SIZE> everyone{ };
+					DWORD length = (DWORD)everyone.size();
+					ready = CreateWellKnownSid(WinWorldSid, nullptr, everyone.data(), &length)
+						&& AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, everyone.data());
+				};
+
+				for (DWORD index = 0; ready && old != nullptr && index < info.AceCount; index++)
+				{
+					void* ace = nullptr;
+
+					if (!GetAce(old, index, &ace))
+					{
+						ready = false;
+						break;
+					};
+
+					if (!IsMarkerAce(*(const ACCESS_ALLOWED_ACE*)ace))
+						ready = AddAce(acl, ACL_REVISION, MAXDWORD, ace, ((const ACE_HEADER*)ace)->AceSize) != FALSE;
+				};
+
+				if (ready && AddAccessAllowedAce(acl, ACL_REVISION, marker_rights, sid.data()))
+				{
+					TOKEN_DEFAULT_DACL replacement{ acl };
+					done = SetTokenInformation(token, TokenDefaultDacl, &replacement, sizeof(replacement)) != FALSE;
+				};
+			};
+		};
+
+		CloseHandle(token);
+
+		return done;
+	};
+
+	std::optional<Process::Marker> Process::MarkerOfProcess(void* process)
+	{
+		DWORD code = 0;
+
+		if (process == nullptr || !GetExitCodeProcess(process, &code) || code != STILL_ACTIVE)
+			return std::nullopt;
+
+		HANDLE token = nullptr;
+
+		if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+			return std::nullopt;
+
+		std::vector<char> current;
+		std::optional<Marker> found;
+
+		if (ReadDefaultDacl(token, current))
+		{
+			const PACL acl = ((const TOKEN_DEFAULT_DACL*)current.data())->DefaultDacl;
+			ACL_SIZE_INFORMATION info{ };
+
+			if (acl != nullptr && GetAclInformation(acl, &info, sizeof(info), AclSizeInformation))
+				for (DWORD index = 0; index < info.AceCount && !found; index++)
+				{
+					void* ace = nullptr;
+
+					if (GetAce(acl, index, &ace) && IsMarkerAce(*(const ACCESS_ALLOWED_ACE*)ace))
+						found = MarkerOfSid((PSID)&((const ACCESS_ALLOWED_ACE*)ace)->SidStart);
+				};
+		};
+
+		CloseHandle(token);
+
+		return found;
+	};
+
+	bool Process::SameLaunch(const Marker& first, const Marker& second)
+	{
+		return first.launcher == second.launcher && first.launcherStart == second.launcherStart && first.sequence == second.sequence;
+	};
+
+	std::string Process::MarkerText(const Marker& marker)
+	{
+		return "launcher " + std::to_string(marker.launcher) + " launch " + std::to_string(marker.sequence)
+			+ (marker.kind == detached_kind ? " detached" : " contained");
+	};
+
+	bool Process::LauncherAlive(const Marker& marker)
+	{
+		return Answers(marker.launcher, marker.launcherStart);
+	};
+
+	std::vector<Process::Orphan> Process::SweepOrphans(const std::function<void(const std::string&)>& log)
+	{
+		static std::mutex seenMutex;
+		static std::map<std::pair<uint32_t, int64_t>, std::optional<Marker>> seen;
+
+		std::vector<Orphan> orphans;
+		const std::vector<Listed> listed = List();
+
+		if (listed.empty())
+			return orphans;
+
+		const DWORD own = GetCurrentProcessId();
+		const std::lock_guard sweeping(seenMutex);
+		std::map<std::pair<uint32_t, int64_t>, std::optional<Marker>> current;
+		std::vector<std::pair<Orphan, HANDLE>> found;
+
+		for (const Listed& item : listed)
+		{
+			const DWORD id = item.id;
+
+			if (id == own || id == 0)
+				continue;
+
+			const std::pair<uint32_t, int64_t> key{ id, item.created };
+			const auto known = seen.find(key);
+			HANDLE process = nullptr;
+
+			if (known != seen.end())
+				current.insert(seen.extract(known));
+			else
+			{
+				process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, id);
+				current.emplace(key, process != nullptr && StartTime(process) == item.created ? MarkerOfProcess(process) : std::nullopt);
+			};
+
+			const std::optional<Marker>& marker = current.at(key);
+
+			if (!marker || LauncherAlive(*marker))
+			{
+				if (process != nullptr)
+					CloseHandle(process);
+
+				continue;
+			};
+
+			if (process == nullptr)
+				process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, id);
+
+			if (process == nullptr)
+				continue;
+
+			if (StartTime(process) != item.created)
+			{
+				CloseHandle(process);
+				continue;
+			};
+
+			Orphan orphan;
+			orphan.id = id;
+			orphan.marker = *marker;
+			orphan.image = Text::Narrow(item.image);
+			found.emplace_back(std::move(orphan), process);
+		};
+
+		seen.swap(current);
+
+		std::unordered_set<DWORD> ids;
+		std::unordered_map<DWORD, int> hidden;
+
+		for (const auto& [orphan, process] : found)
+			ids.insert(orphan.id);
+
+		if (!ids.empty())
+		{
+			OrphanSearch search{ &ids, &hidden };
+
+			const HDESK input = OpenInputDesktop(0, FALSE, GENERIC_READ);
+
+			if (input == nullptr || !EnumDesktopWindows(input, &HideOrphanWindow, (LPARAM)&search))
+				EnumWindows(&HideOrphanWindow, (LPARAM)&search);
+
+			if (input != nullptr)
+				CloseDesktop(input);
+		};
+
+		for (auto& [orphan, process] : found)
+		{
+			orphan.concealed = hidden[orphan.id];
+
+			if (orphan.marker.kind == contained_kind && TerminateProcess(process, 0))
+			{
+				WaitForSingleObject(process, exit_wait_ms);
+				orphan.ended = true;
+			};
+
+			CloseHandle(process);
+
+			if (log)
+				log("orphan pid " + std::to_string(orphan.id) + " " + orphan.image + " (" + MarkerText(orphan.marker) + ", launcher gone)"
+					+ (orphan.ended ? " ended" : "") + (orphan.concealed > 0 ? ", " + std::to_string(orphan.concealed) + " window(s) hidden" : ""));
+
+			orphans.push_back(std::move(orphan));
+		};
+
+		return orphans;
 	};
 
 	bool Process::WriteAll(void* file, std::string_view line)
@@ -533,7 +901,7 @@ namespace Loom
 
 		const BOOL started = CreateProcessW(
 			executable.c_str(), line.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+			CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
 			nullptr, workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
 			&startup.StartupInfo, &process);
 
@@ -548,11 +916,27 @@ namespace Loom
 			return false;
 		};
 
+		static const int64_t launcherStart = StartTime(GetCurrentProcess());
+
+		const Marker marker{ GetCurrentProcessId(), launcherStart, ++g_sequence, contained_kind };
+
+		if (!SetMarker(process.hProcess, marker))
+		{
+			error = "its process could not be marked: " + SystemError(GetLastError());
+			TerminateJobObject(job, 1);
+			CloseHandle(process.hThread);
+			CloseHandle(process.hProcess);
+			closePipes();
+			CloseHandle(job);
+			return false;
+		};
+
+		ResumeThread(process.hThread);
+		CloseHandle(process.hThread);
 		CloseHandle(childInput);
 		CloseHandle(childOutput);
-		CloseHandle(process.hThread);
 
-		launched = { process.hProcess, job, input, output };
+		launched = { process.hProcess, job, input, output, marker };
 
 		return true;
 	};

@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -23,6 +25,21 @@ namespace Loom
 		class ConsoleGuard;
 		class AudioGuard;
 
+		// Which launch made a process: the launcher and when it started, the launch's number, and
+		// whether the process is contained (ended with its launch) or detached (left running, hidden).
+		struct Marker
+		{
+			uint32_t launcher = 0;
+			int64_t launcherStart = 0;
+			uint32_t sequence = 0;
+			uint32_t kind = 0;
+
+			bool operator==(const Marker&) const = default;
+		};
+
+		static constexpr uint32_t contained_kind = 0;
+		static constexpr uint32_t detached_kind = 1;
+
 		// A running child, its job and the ends of its pipes. The child dies with the job.
 		struct Launched
 		{
@@ -30,6 +47,7 @@ namespace Loom
 			void* job = nullptr;
 			void* input = nullptr;
 			void* output = nullptr;
+			Marker marker{ };
 		};
 
 		// Writes every byte of the line to the file, or returns false.
@@ -82,6 +100,16 @@ namespace Loom
 		// When the process started, in file time ticks, or 0 if that cannot be read.
 		static int64_t StartTime(void* process);
 
+		struct Listed
+		{
+			uint32_t id;
+			int64_t created;
+			std::wstring image;
+		};
+
+		// Every process with its start time, from one system call. Empty if it cannot be read.
+		static std::vector<Listed> List();
+
 		// Whether the process with this id and start time is doing anything. One
 		// down to its last thread is frozen, and can never answer or finish.
 		static bool Alive(uint32_t id, int64_t startTime);
@@ -104,5 +132,32 @@ namespace Loom
 		// (a packaged app such as the Store's pwsh starts outside its caller's job), until none is left,
 		// then returns the job's processes. A console's own conhost.exe is left out.
 		static std::vector<Member> Adopt(void* job);
+
+		// The marker in the process's token default DACL, which its children inherit, or none.
+		static std::optional<Marker> MarkerOfProcess(void* process);
+
+
+		// Puts the marker in the process's token default DACL in place of any other. False if it cannot.
+		static bool SetMarker(void* process, const Marker& marker);
+
+		// Whether both come from one launch, whatever their kind.
+		static bool SameLaunch(const Marker& first, const Marker& second);
+
+		static std::string MarkerText(const Marker& marker);
+
+		// Whether the launcher the marker names still runs.
+		static bool LauncherAlive(const Marker& marker);
+
+		struct Orphan
+		{
+			uint32_t id = 0;
+			Marker marker;
+			std::string image;
+			bool ended = false;
+			int concealed = 0;
+		};
+
+		// Ends contained processes whose launcher is gone, and conceals the windows of any orphan.
+		static std::vector<Orphan> SweepOrphans(const std::function<void(const std::string&)>& log = { });
 	};
 };
