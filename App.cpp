@@ -1,6 +1,7 @@
 #include "App.h"
 
 #include "AppPacing.h"
+#include "ClickTiming.h"
 #include "EditorTheme.h"
 #include "ImGuiAutoscroll.h"
 #include "Placement.h"
@@ -42,6 +43,8 @@ namespace Loom
 		constexpr const char* glsl_version = "#version 330";
 		constexpr const char* screenshot_argument = "--screenshot";
 		constexpr const char* record_argument = "--record";
+		constexpr const char* time_click_argument = "--time-click";
+		constexpr double timed_frame_wait = 1.0 / 60;
 		constexpr const char* record_frame_format = "frame_%05d.png";
 		constexpr size_t record_name_capacity = 32;
 		constexpr int default_record_interval_ms = 200;
@@ -84,6 +87,7 @@ namespace Loom
 			std::filesystem::path placementFile;
 			std::optional<Placement> placed{ };
 			std::optional<Placement> lastPlacement{ };
+			std::optional<ClickTiming> timing{ };
 			bool hidden = false;
 			bool firstRun = false;
 			bool migrated = false;
@@ -286,6 +290,10 @@ namespace Loom
 		{
 			ImGui_ImplOpenGL3_NewFrame();
 			ImGui_ImplGlfw_NewFrame();
+
+			if (app.timing)
+				app.timing->Feed();
+
 			Padded(true, [] { ImGui::NewFrame(); });
 
 			const bool backdrop = Ask(app.callbacks.backdrop);
@@ -412,8 +420,19 @@ namespace Loom
 					recordInterval = parsed / milliseconds_per_second;
 		};
 
+		std::filesystem::path timings;
+
+		for (size_t index = 0; index + 2 < app.arguments.size(); ++index)
+		{
+			if (app.arguments[index] != time_click_argument)
+				continue;
+
+			app.timing.emplace(ClickTiming::Options{ .label = app.arguments[index + 1] });
+			timings = FolderPath(app.arguments[index + 2]);
+		};
+
 		const bool recordingFrames = !recording.empty() && recordSeconds > 0.0;
-		app.hidden = !screenshot.empty() || recordingFrames;
+		app.hidden = !screenshot.empty() || recordingFrames || app.timing;
 
 		CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -507,6 +526,9 @@ namespace Loom
 
 		Call(app.callbacks.setup);
 
+		if (app.timing)
+			app.timing->Listen();
+
 		bool captured = true;
 		double lastInput = glfwGetTime();
 		const double recordStart = glfwGetTime();
@@ -528,7 +550,9 @@ namespace Loom
 				[window](const int button) { return glfwGetMouseButton(window, button) == GLFW_PRESS; });
 			const double chosen = FrameWait(Ask(app.callbacks.busy), held, glfwGetTime() - lastInput, minimised);
 			const double asked = app.callbacks.wait ? app.callbacks.wait(chosen) : chosen;
-			const double wait = recordingFrames ? std::clamp(nextFrame - glfwGetTime(), 0.0, asked) : asked;
+			const double wait = recordingFrames ? std::clamp(nextFrame - glfwGetTime(), 0.0, asked)
+				: app.timing ? std::min(asked, timed_frame_wait)
+				: asked;
 
 			app.polling = true;
 			const double before = glfwGetTime();
@@ -538,11 +562,17 @@ namespace Loom
 			if (glfwGetTime() - before < wait * woken_share)
 				lastInput = glfwGetTime();
 
+			if (app.timing)
+				app.timing->Begin(glfwGetTime());
+
 			RenderFrame(!minimised);
 
 			Call(app.callbacks.frameDone);
 
 			ExtensionRegistry::SaveIfTabsChanged(app.tabState);
+
+			if (app.timing)
+				app.timing->End(glfwGetTime());
 
 			if (minimised)
 				continue;
@@ -561,6 +591,14 @@ namespace Loom
 					captured = Capture(window, recording / name);
 					++recorded;
 					nextFrame = std::max(recordStart + recorded * recordInterval, now);
+				};
+			}
+			else if (app.timing)
+			{
+				if (app.timing->Done())
+				{
+					captured = app.timing->Clicked() && app.timing->Write(timings);
+					break;
 				};
 			}
 			else if (app.hidden && app.frames >= frames)

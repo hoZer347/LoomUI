@@ -24,6 +24,8 @@ namespace Loom
 	* - --record folder seconds [interval_ms] runs hidden the same way, writes frame_00000.png, frame_00001.png, ...
 	*   into the folder (made if missing) every interval_ms (200 by default) and exits after the seconds, 1 when a
 	*   frame cannot be written
+	* - --time-click label file runs hidden the same way, clicks the item with that label once it holds still
+	*   (ClickTiming), writes every frame's milliseconds to the file and exits, 1 when nothing was clicked
 	* - Runs once per process
 	*/
 	struct App final
