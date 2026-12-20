@@ -18,7 +18,24 @@ namespace
 	constexpr DWORD feed_step_ms = 10;
 	constexpr int usage_error = 2;
 	constexpr int audio_error = 3;
+	constexpr int go_error = 4;
 	constexpr int success = 0;
+	constexpr DWORD go_wait_ms = 60000;
+
+	// Opens no audio until the starter has finished placing this process, e.g. in its job.
+	bool WaitForGo(const wchar_t* name)
+	{
+		const HANDLE go = OpenEventW(SYNCHRONIZE, FALSE, name);
+
+		if (go == nullptr)
+			return false;
+
+		const bool signalled = WaitForSingleObject(go, go_wait_ms) == WAIT_OBJECT_0;
+
+		CloseHandle(go);
+
+		return signalled;
+	};
 
 	bool Play(DWORD duration)
 	{
@@ -76,10 +93,10 @@ int wmain(int count, wchar_t** arguments)
 {
 	DWORD duration = default_duration_ms;
 
-	if (count > 2)
+	if (count > 3)
 		return usage_error;
 
-	if (count == 2)
+	if (count >= 2)
 	{
 		wchar_t* end = nullptr;
 		duration = (DWORD)wcstoul(arguments[1], &end, 10);
@@ -87,6 +104,9 @@ int wmain(int count, wchar_t** arguments)
 		if (end == arguments[1] || *end != L'\0')
 			return usage_error;
 	}
+
+	if (count == 3 && !WaitForGo(arguments[2]))
+		return go_error;
 
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
 		return audio_error;

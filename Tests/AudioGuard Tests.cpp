@@ -6,6 +6,7 @@
 #include "Testing/OuterMute.h"
 #include "Testing/TempFolder.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,7 @@
 #include <Windows.h>
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
+#include <wbemidl.h>
 #include <wrl/client.h>
 
 using Loom::Testing::load_slack;
@@ -43,6 +45,9 @@ namespace
 	constexpr DWORD short_play_ms = 4000;
 	constexpr DWORD probe_play_ms = 300;
 	constexpr DWORD audio_error = 3;
+	constexpr const wchar_t* wmi_namespace = L"ROOT\\CIMV2";
+	constexpr const wchar_t* go_event_prefix = L"Local\\LoomUIAudioGuardTestGo.";
+	constexpr DWORD player_access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 	constexpr auto wait_limit = std::chrono::seconds(10) * load_slack;
 	constexpr auto hold_time = std::chrono::milliseconds(2500);
 	constexpr auto poll_step = std::chrono::milliseconds(50);
@@ -141,40 +146,136 @@ namespace
 		return muted;
 	};
 
+	struct Bstr final
+	{
+		explicit Bstr(const wchar_t* text) : value(SysAllocString(text)) { };
+		~Bstr() { SysFreeString(value); };
+
+		Bstr(const Bstr&) = delete;
+		Bstr& operator=(const Bstr&) = delete;
+
+		BSTR value;
+	};
+
+	struct Variant final
+	{
+		Variant() { VariantInit(&value); };
+		~Variant() { VariantClear(&value); };
+
+		Variant(const Variant&) = delete;
+		Variant& operator=(const Variant&) = delete;
+
+		VARIANT value;
+	};
+
+	bool PutProperty(IWbemClassObject* object, const wchar_t* name, Variant& variant)
+	{
+		return SUCCEEDED(object->Put(name, 0, &variant.value, 0));
+	};
+
+	// Starts the command through WMI, so the process is a child of the WMI provider host and not of any job this process is in.
+	std::optional<DWORD> StartThroughWmi(const std::wstring& command)
+	{
+		const ComScope com;
+		ComPtr<IWbemLocator> locator;
+		ComPtr<IWbemServices> services;
+		ComPtr<IWbemClassObject> processClass;
+		ComPtr<IWbemClassObject> startupClass;
+		ComPtr<IWbemClassObject> signature;
+		ComPtr<IWbemClassObject> input;
+		ComPtr<IWbemClassObject> startup;
+		ComPtr<IWbemClassObject> output;
+		const Bstr wmiNamespace(wmi_namespace);
+		const Bstr processClassName(L"Win32_Process");
+		const Bstr startupClassName(L"Win32_ProcessStartup");
+		const Bstr createName(L"Create");
+		Variant commandLine;
+		Variant showWindow;
+		Variant startupObject;
+		Variant returned;
+		Variant started;
+
+		if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&locator)))
+			|| FAILED(locator->ConnectServer(wmiNamespace.value, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &services))
+			|| FAILED(CoSetProxyBlanket(services.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE))
+			|| FAILED(services->GetObject(processClassName.value, 0, nullptr, &processClass, nullptr))
+			|| FAILED(services->GetObject(startupClassName.value, 0, nullptr, &startupClass, nullptr))
+			|| FAILED(processClass->GetMethod(createName.value, 0, &signature, nullptr))
+			|| FAILED(signature->SpawnInstance(0, &input))
+			|| FAILED(startupClass->SpawnInstance(0, &startup)))
+			return std::nullopt;
+
+		commandLine.value.vt = VT_BSTR;
+		commandLine.value.bstrVal = SysAllocString(command.c_str());
+		showWindow.value.vt = VT_I4;
+		showWindow.value.lVal = SW_HIDE;
+		startupObject.value.vt = VT_UNKNOWN;
+		startupObject.value.punkVal = startup.Get();
+		startupObject.value.punkVal->AddRef();
+
+		if (!PutProperty(startup.Get(), L"ShowWindow", showWindow)
+			|| !PutProperty(input.Get(), L"CommandLine", commandLine)
+			|| !PutProperty(input.Get(), L"ProcessStartupInformation", startupObject)
+			|| FAILED(services->ExecMethod(processClassName.value, createName.value, 0, nullptr, input.Get(), &output, nullptr))
+			|| FAILED(output->Get(L"ReturnValue", 0, &returned.value, nullptr, nullptr))
+			|| returned.value.lVal != 0
+			|| FAILED(output->Get(L"ProcessId", 0, &started.value, nullptr, nullptr)))
+			return std::nullopt;
+
+		return static_cast<DWORD>(started.value.lVal);
+	};
+
+	bool SameFile(const std::filesystem::path& first, const std::filesystem::path& second)
+	{
+		std::error_code error;
+
+		return std::filesystem::equivalent(first, second, error);
+	};
+
 	struct Player final
 	{
 		Player(DWORD duration, HANDLE job, const std::filesystem::path& exe = PlayerPath())
 		{
-			std::wstring command = L"\"" + exe.wstring() + L"\" " + std::to_wstring(duration);
-			STARTUPINFOW startup{ };
-			startup.cb = sizeof(startup);
-			PROCESS_INFORMATION information{ };
+			static std::atomic<unsigned> counter = 0;
 
-			if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &information))
+			const std::wstring event = std::wstring(go_event_prefix) + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(counter++);
+
+			go = CreateEventW(nullptr, TRUE, FALSE, event.c_str());
+
+			if (go == nullptr)
 				return;
 
-			if (job != nullptr && !AssignProcessToJobObject(job, information.hProcess))
+			const std::wstring command = L"\"" + exe.wstring() + L"\" " + std::to_wstring(duration) + L" " + event;
+			const std::optional<DWORD> started = StartThroughWmi(command);
+			const HANDLE opened = started ? OpenProcess(player_access, FALSE, *started) : nullptr;
+
+			if (opened == nullptr)
+				return;
+
+			if (!SameFile(ImagePath(opened), exe)
+				|| (job != nullptr && !AssignProcessToJobObject(job, opened))
+				|| !SetEvent(go))
 			{
-				TerminateProcess(information.hProcess, 1);
-				CloseHandle(information.hThread);
-				CloseHandle(information.hProcess);
+				TerminateProcess(opened, 1);
+				CloseHandle(opened);
 				return;
 			}
 
-			ResumeThread(information.hThread);
-			CloseHandle(information.hThread);
-			process = information.hProcess;
-			pid = information.dwProcessId;
+			process = opened;
+			pid = *started;
 		};
 
 		~Player()
 		{
-			if (process == nullptr)
-				return;
+			if (process != nullptr)
+			{
+				TerminateProcess(process, 1);
+				WaitForSingleObject(process, INFINITE);
+				CloseHandle(process);
+			}
 
-			TerminateProcess(process, 1);
-			WaitForSingleObject(process, INFINITE);
-			CloseHandle(process);
+			if (go != nullptr)
+				CloseHandle(go);
 		};
 
 		Player(const Player&) = delete;
@@ -213,6 +314,10 @@ namespace
 
 		HANDLE process = nullptr;
 		DWORD pid = 0;
+
+	private:
+		// Held for the player's life, so the event is still there whenever the player opens it.
+		HANDLE go = nullptr;
 	};
 
 	// Points the ledger at a scratch folder, so the tests never read or write the real one.
