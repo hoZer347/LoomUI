@@ -8,6 +8,7 @@
 #include "ExtensionRegistry.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +33,12 @@ namespace
 	constexpr const char* close_flag = "--loom-close";
 	constexpr const wchar_t* main_window_property = L"Loom.MainWindow";
 	constexpr const char* screenshot_argument = "--screenshot";
+	constexpr const char* record_argument = "--record";
+	constexpr const char* record_seconds = "2";
+	constexpr const char* record_interval_ms = "250";
+	constexpr int least_recorded = 4;
+	constexpr const char* record_frame_format = "frame_%05d.png";
+	constexpr size_t record_name_capacity = 32;
 	constexpr const char* project_argument = "--project";
 	constexpr const char* settings_folder = "Loom App Tests";
 	constexpr const char* previous_folder = "Loom App Tests Old";
@@ -93,20 +100,8 @@ namespace
 		};
 	};
 
-	Run RunApp(
-		const TempFolder& folder,
-		const std::filesystem::path& capture,
-		const char* const flag = nullptr,
-		const char* const captureFrames = capture_frames)
+	Run Parsed(const Finished& finished)
 	{
-		std::vector<std::string> arguments{ app_mode, folder.path.string() };
-
-		if (flag != nullptr)
-			arguments.push_back(flag);
-
-		arguments.insert(arguments.end(), { screenshot_argument, capture.string(), captureFrames, project_argument, folder.Project().string() });
-
-		const Finished finished = RunHidden(arguments);
 		Run run;
 		run.exit = finished.exit;
 
@@ -123,6 +118,39 @@ namespace
 		};
 
 		return run;
+	};
+
+	Run RunApp(
+		const TempFolder& folder,
+		const std::filesystem::path& capture,
+		const char* const flag = nullptr,
+		const char* const captureFrames = capture_frames)
+	{
+		std::vector<std::string> arguments{ app_mode, folder.path.string() };
+
+		if (flag != nullptr)
+			arguments.push_back(flag);
+
+		arguments.insert(arguments.end(), { screenshot_argument, capture.string(), captureFrames, project_argument, folder.Project().string() });
+
+		return Parsed(RunHidden(arguments));
+	};
+
+	Run RecordApp(
+		const TempFolder& folder,
+		const std::filesystem::path& frames)
+	{
+		return Parsed(RunHidden({ app_mode, folder.path.string(), record_argument, frames.string(), record_seconds, record_interval_ms, project_argument, folder.Project().string() }));
+	};
+
+	std::filesystem::path RecordedFrame(
+		const std::filesystem::path& frames,
+		const int index)
+	{
+		char name[record_name_capacity];
+		std::snprintf(name, sizeof(name), record_frame_format, index);
+
+		return frames / name;
 	};
 
 	std::string Bytes(const std::filesystem::path& file)
@@ -404,6 +432,48 @@ TEST_CASE("a screenshot run closed through its marked main window stops and exit
 	CHECK(run.Count("frames") > close_after);
 	CHECK(run.Count("frames") < std::atoi(closing_frames));
 	CHECK_FALSE(std::filesystem::exists(folder.Capture()));
+}
+
+TEST_CASE("a record run writes numbered 1280 by 800 frames into a folder it makes, then exits after its seconds")
+{
+	const TempFolder folder;
+	const std::filesystem::path frames = folder.path / "Frames" / "Nested";
+	const Run run = RecordApp(folder, frames);
+
+	REQUIRE(run.exit == 0);
+	CHECK(run.Count("stop") == 1);
+
+	const auto count = std::distance(std::filesystem::directory_iterator(frames), std::filesystem::directory_iterator());
+
+	CHECK(count >= least_recorded);
+
+	for (int index = 0; index < count; ++index)
+	{
+		const std::filesystem::path frame = RecordedFrame(frames, index);
+		int width = 0;
+		int height = 0;
+		std::string error;
+
+		INFO(frame.string(), ": ", error);
+		REQUIRE(Loom::Images::Measure(frame, width, height, error));
+		CHECK(width == capture_width);
+		CHECK(height == capture_height);
+	};
+
+	CHECK_FALSE(std::filesystem::exists(folder.Settings() / "window.txt"));
+}
+
+TEST_CASE("a record run whose folder cannot be made exits with 1, after stopping")
+{
+	const TempFolder folder;
+	const std::filesystem::path blocked = folder.path / "Blocked";
+	std::ofstream(blocked) << "a file";
+
+	const Run run = RecordApp(folder, blocked / "Frames");
+
+	CHECK(run.exit == capture_failed);
+	CHECK(run.Count("stop") == 1);
+	CHECK(std::filesystem::is_regular_file(blocked));
 }
 
 #pragma endregion

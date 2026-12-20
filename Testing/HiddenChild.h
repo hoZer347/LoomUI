@@ -48,8 +48,11 @@ namespace
 		std::string output;
 	};
 
-	// Runs this test executable with arguments on a hidden desktop, and gives its exit code and all it printed.
-	Finished RunHidden(const std::vector<std::string>& arguments)
+	// Runs the executable with arguments on a hidden desktop, and gives its exit code and all it printed.
+	Finished RunHidden(
+		const std::filesystem::path& executable,
+		const std::vector<std::string>& arguments,
+		const std::chrono::milliseconds limit = std::chrono::duration_cast<std::chrono::milliseconds>(child_limit))
 	{
 		const HiddenDesktop desktop;
 		Loom::Process::Launched launched;
@@ -57,15 +60,13 @@ namespace
 		Finished finished;
 
 		if (desktop.desktop == nullptr
-			|| !Loom::Process::Launch(test_executable, arguments, { }, launched, error, desktop.name))
+			|| !Loom::Process::Launch(executable, arguments, { }, launched, error, desktop.name))
 		{
 			finished.output = "launch failed: " + error;
 			return finished;
 		};
 
-		const DWORD limit = (DWORD)std::chrono::duration_cast<std::chrono::milliseconds>(child_limit).count();
-
-		if (WaitForSingleObject(launched.process, limit) != WAIT_OBJECT_0)
+		if (WaitForSingleObject(launched.process, (DWORD)limit.count()) != WAIT_OBJECT_0)
 			TerminateProcess(launched.process, child_timed_out);
 
 		WaitForSingleObject(launched.process, INFINITE);
@@ -82,6 +83,12 @@ namespace
 				CloseHandle(handle);
 
 		return finished;
+	};
+
+	// Runs this test executable with arguments on a hidden desktop.
+	Finished RunHidden(const std::vector<std::string>& arguments)
+	{
+		return RunHidden(test_executable, arguments);
 	};
 }
 

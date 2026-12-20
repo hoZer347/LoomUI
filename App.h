@@ -21,6 +21,9 @@ namespace Loom
 	* - The app gives Run its setup and its panels, and App keeps the rest the same from app to app: the window
 	*   where it sat, imgui.ini beside it in the app's settings folder, the project argument and --screenshot
 	* - --screenshot file [frames] runs hidden without viewports, writes the frame as a PNG and exits, 1 when it cannot
+	* - --record folder seconds [interval_ms] runs hidden the same way, writes frame_00000.png, frame_00001.png, ...
+	*   into the folder (made if missing) every interval_ms (200 by default) and exits after the seconds, 1 when a
+	*   frame cannot be written
 	* - Runs once per process
 	*/
 	struct App final

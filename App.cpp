@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +41,11 @@ namespace Loom
 
 		constexpr const char* glsl_version = "#version 330";
 		constexpr const char* screenshot_argument = "--screenshot";
+		constexpr const char* record_argument = "--record";
+		constexpr const char* record_frame_format = "frame_%05d.png";
+		constexpr size_t record_name_capacity = 32;
+		constexpr int default_record_interval_ms = 200;
+		constexpr double milliseconds_per_second = 1000.0;
 		constexpr const char* placement_file = "window.txt";
 		constexpr const char* layout_file = "imgui.ini";
 		constexpr const wchar_t* main_window_property = L"Loom.MainWindow";
@@ -389,7 +395,25 @@ namespace Loom
 					frames = parsed;
 		};
 
-		app.hidden = !screenshot.empty();
+		std::filesystem::path recording;
+		double recordSeconds = 0.0;
+		double recordInterval = default_record_interval_ms / milliseconds_per_second;
+
+		for (size_t index = 0; index + 2 < app.arguments.size(); ++index)
+		{
+			if (app.arguments[index] != record_argument)
+				continue;
+
+			recording = FolderPath(app.arguments[index + 1]);
+			recordSeconds = std::atof(app.arguments[index + 2].c_str());
+
+			if (index + 3 < app.arguments.size())
+				if (const int parsed = std::atoi(app.arguments[index + 3].c_str()); parsed > 0)
+					recordInterval = parsed / milliseconds_per_second;
+		};
+
+		const bool recordingFrames = !recording.empty() && recordSeconds > 0.0;
+		app.hidden = !screenshot.empty() || recordingFrames;
 
 		CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -485,6 +509,16 @@ namespace Loom
 
 		bool captured = true;
 		double lastInput = glfwGetTime();
+		const double recordStart = glfwGetTime();
+		double nextFrame = recordStart;
+		int recorded = 0;
+
+		if (recordingFrames)
+		{
+			std::error_code created;
+			std::filesystem::create_directories(recording, created);
+			captured = !created;
+		};
 
 		while (!glfwWindowShouldClose(window))
 		{
@@ -493,7 +527,8 @@ namespace Loom
 				mouse_buttons,
 				[window](const int button) { return glfwGetMouseButton(window, button) == GLFW_PRESS; });
 			const double chosen = FrameWait(Ask(app.callbacks.busy), held, glfwGetTime() - lastInput, minimised);
-			const double wait = app.callbacks.wait ? app.callbacks.wait(chosen) : chosen;
+			const double asked = app.callbacks.wait ? app.callbacks.wait(chosen) : chosen;
+			const double wait = recordingFrames ? std::clamp(nextFrame - glfwGetTime(), 0.0, asked) : asked;
 
 			app.polling = true;
 			const double before = glfwGetTime();
@@ -512,7 +547,23 @@ namespace Loom
 			if (minimised)
 				continue;
 
-			if (app.hidden && app.frames >= frames)
+			if (recordingFrames)
+			{
+				const double now = glfwGetTime();
+
+				if (!captured || now - recordStart >= recordSeconds)
+					break;
+
+				if (now >= nextFrame)
+				{
+					char name[record_name_capacity];
+					std::snprintf(name, sizeof(name), record_frame_format, recorded);
+					captured = Capture(window, recording / name);
+					++recorded;
+					nextFrame = std::max(recordStart + recorded * recordInterval, now);
+				};
+			}
+			else if (app.hidden && app.frames >= frames)
 			{
 				captured = Capture(window, screenshot);
 				break;
