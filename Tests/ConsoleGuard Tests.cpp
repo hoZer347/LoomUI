@@ -1,11 +1,13 @@
 #include "doctest.h"
 
 #include "ConsoleGuard.h"
+#include "LoomProcess.h"
 #include "Testing/Load.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -849,3 +851,252 @@ TEST_CASE("A ConsoleGuard stays cheap while a Terminal process holding thousands
 	CHECK(scene.TerminalVisible());
 	CHECK(share < guard_cpu_limit);
 };
+
+#pragma region Escaped Processes
+
+namespace
+{
+	constexpr wchar_t escapes_quietly[] = L"cmd.exe /c ping -n 300 127.0.0.1 >nul";
+	constexpr wchar_t power_shell[] = LR"(WindowsPowerShell\v1.0\powershell.exe)";
+	constexpr char brokered_escape[] =
+		"$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]8 }; "
+		"$made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c ping -n 300 127.0.0.1'; ProcessStartupInformation = $startup }; "
+		"[Console]::Out.WriteLine($made.ProcessId); [Console]::Out.Flush(); Start-Sleep -Seconds 60";
+	constexpr DWORD escapee_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE;
+	constexpr DWORD end_limit_ms = 10000 * load_slack;
+	constexpr DWORD ended_code = 1;
+	constexpr size_t line_capacity = 64;
+
+	struct Agent final
+	{
+		Agent(const Scene& scene, const std::filesystem::path& executable, const std::vector<std::string>& arguments)
+			: started(Loom::Process::Launch(executable, arguments, { }, launched, error, scene.name))
+		{
+		};
+
+		~Agent()
+		{
+			if (launched.job != nullptr)
+				TerminateJobObject(launched.job, ended_code);
+
+			for (void* const handle : { launched.input, launched.output, launched.job, launched.process })
+				if (handle != nullptr)
+					CloseHandle(handle);
+		};
+
+		Agent(const Agent&) = delete;
+		Agent& operator=(const Agent&) = delete;
+
+		Loom::Process::Launched launched{ };
+		std::string error;
+		const bool started;
+	};
+
+	struct Escapee final
+	{
+		explicit Escapee(HANDLE opened)
+			: process(opened)
+		{
+		};
+
+		~Escapee()
+		{
+			if (process == nullptr)
+				return;
+
+			if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+				TerminateProcess(process, ended_code);
+
+			CloseHandle(process);
+		};
+
+		Escapee(const Escapee&) = delete;
+		Escapee& operator=(const Escapee&) = delete;
+
+		bool InJob(HANDLE job) const
+		{
+			BOOL inside = FALSE;
+
+			return IsProcessInJob(process, job, &inside) && inside;
+		};
+
+		bool Ends() const
+		{
+			return WaitForSingleObject(process, end_limit_ms) == WAIT_OBJECT_0;
+		};
+
+		const HANDLE process;
+	};
+
+	std::vector<BYTE> DefaultDacl(HANDLE process)
+	{
+		HANDLE token = nullptr;
+
+		if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+			return { };
+
+		DWORD size = 0;
+		GetTokenInformation(token, TokenDefaultDacl, nullptr, 0, &size);
+
+		std::vector<BYTE> dacl(size);
+		const bool read = size > 0 && GetTokenInformation(token, TokenDefaultDacl, dacl.data(), size, &size);
+		CloseHandle(token);
+
+		return read ? dacl : std::vector<BYTE>{ };
+	};
+
+	HANDLE EscapeFrom(const Scene& scene, HANDLE agent, const wchar_t* line, DWORD flags)
+	{
+		std::vector<BYTE> dacl = DefaultDacl(agent);
+
+		if (dacl.empty())
+			return nullptr;
+
+		std::wstring command = line;
+		std::wstring desktopName = scene.name;
+
+		STARTUPINFOW startup{ };
+		startup.cb = sizeof(startup);
+		startup.lpDesktop = desktopName.data();
+
+		PROCESS_INFORMATION information{ };
+
+		if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags | CREATE_SUSPENDED, nullptr, nullptr, &startup, &information))
+			return nullptr;
+
+		HANDLE token = nullptr;
+		const bool inherited = OpenProcessToken(information.hProcess, TOKEN_ADJUST_DEFAULT, &token)
+			&& SetTokenInformation(token, TokenDefaultDacl, dacl.data(), static_cast<DWORD>(dacl.size()));
+
+		if (token)
+			CloseHandle(token);
+
+		if (inherited)
+			ResumeThread(information.hThread);
+		else
+			TerminateProcess(information.hProcess, ended_code);
+
+		CloseHandle(information.hThread);
+
+		if (inherited)
+			return information.hProcess;
+
+		CloseHandle(information.hProcess);
+
+		return nullptr;
+	};
+
+	bool ConsoleVisible(const Scene& scene)
+	{
+		for (const HWND window : scene.Windows(console_class))
+			if (IsWindowVisible(window))
+				return true;
+
+		return false;
+	};
+
+	std::string FirstLine(void* output)
+	{
+		std::string line;
+		char each = 0;
+		DWORD read = 0;
+
+		while (line.size() < line_capacity && ReadFile(output, &each, 1, &read, nullptr) && read == 1 && each != '\n')
+			if (each != '\r')
+				line += each;
+
+		return line;
+	};
+
+	std::filesystem::path PowerShell()
+	{
+		wchar_t system[MAX_PATH]{ };
+		GetSystemDirectoryW(system, MAX_PATH);
+
+		return std::filesystem::path(system) / power_shell;
+	};
+};
+
+TEST_CASE("A ConsoleGuard hides the console window of a process an agent started outside its job")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+	const Escapee escapee(EscapeFrom(scene, agent.launched.process, stays_open, DETACHED_PROCESS));
+	REQUIRE(escapee.process);
+	REQUIRE(Eventually([&scene]() { return !scene.Windows(console_class).empty(); }));
+	CHECK(Eventually([&scene]() { return !ConsoleVisible(scene); }));
+
+	std::this_thread::sleep_for(settle);
+	CHECK_FALSE(ConsoleVisible(scene));
+};
+
+TEST_CASE("A ConsoleGuard leaves the console window of a process started outside the job by someone else visible")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+	const Escapee stranger(EscapeFrom(scene, GetCurrentProcess(), stays_open, DETACHED_PROCESS));
+	REQUIRE(stranger.process);
+	REQUIRE(Eventually([&scene]() { return ConsoleVisible(scene); }));
+
+	std::this_thread::sleep_for(settle);
+	CHECK(ConsoleVisible(scene));
+	CHECK_FALSE(stranger.InJob(agent.launched.job));
+};
+
+TEST_CASE("A process an agent started outside its job ends when the agent's job ends")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	const Escapee escapee(EscapeFrom(scene, agent.launched.process, escapes_quietly, CREATE_NO_WINDOW));
+	REQUIRE(escapee.process);
+
+	{
+		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+
+		CHECK(Eventually([&escapee, &agent]() { return escapee.InJob(agent.launched.job); }));
+		TerminateJobObject(agent.launched.job, ended_code);
+	}
+
+	CHECK(escapee.Ends());
+};
+
+TEST_CASE("A process an agent started through WMI is taken into its job and ends with it")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent agent(scene, PowerShell(), { "-NoProfile", "-NonInteractive", "-Command", brokered_escape });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	const std::string line = FirstLine(agent.launched.output);
+	const DWORD made = static_cast<DWORD>(std::strtoul(line.c_str(), nullptr, 10));
+	REQUIRE(made != 0);
+
+	const Escapee escapee(OpenProcess(escapee_access, FALSE, made));
+	REQUIRE(escapee.process);
+
+	{
+		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop);
+
+		CHECK(Eventually([&escapee, &agent]() { return escapee.InJob(agent.launched.job); }));
+		TerminateJobObject(agent.launched.job, ended_code);
+	}
+
+	CHECK(escapee.Ends());
+};
+
+#pragma endregion

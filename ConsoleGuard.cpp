@@ -1,8 +1,11 @@
 #include "ConsoleGuard.h"
 
+#include "Text.h"
+
 #include <algorithm>
 #include <cwchar>
 #include <future>
+#include <map>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +47,11 @@ namespace Loom
 		constexpr LONG length_mismatch = (LONG)0xC0000004;
 		constexpr size_t handle_buffer_start = 64 * 1024;
 		constexpr size_t handle_buffer_limit = 64 * 1024 * 1024;
+		constexpr unsigned sweep_ticks = 4;
+		constexpr size_t title_capacity = 128;
+		constexpr size_t image_capacity = 1024;
+		constexpr DWORD adopt_rights = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+		constexpr DWORD end_wait_ms = 500;
 
 		using QueryProcess = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
@@ -82,22 +90,27 @@ namespace Loom
 			return Ticks(now) >= Ticks(created) && Ticks(now) - Ticks(created) <= recent_spawn;
 		};
 
-		bool HasArgument(HANDLE process, const wchar_t* argument)
+		std::wstring CommandLineOf(HANDLE process)
 		{
 			const QueryProcess query = (QueryProcess)GetProcAddress(GetModuleHandleW(ntdll_name), query_name);
 
 			if (query == nullptr)
-				return false;
+				return { };
 
 			std::vector<char> buffer(command_line_capacity);
 			ULONG length = 0;
 
 			if (query(process, command_line_class, buffer.data(), (ULONG)buffer.size(), &length) < 0)
-				return false;
+				return { };
 
 			const UNICODE_STRING& line = *(const UNICODE_STRING*)buffer.data();
 
-			return std::wstring_view(line.Buffer, line.Length / sizeof(wchar_t)).find(argument) != std::wstring_view::npos;
+			return std::wstring(line.Buffer, line.Length / sizeof(wchar_t));
+		};
+
+		bool HasArgument(HANDLE process, const wchar_t* argument)
+		{
+			return CommandLineOf(process).find(argument) != std::wstring::npos;
 		};
 
 		std::unordered_map<DWORD, DWORD> ParentsOfAll()
@@ -186,29 +199,26 @@ namespace Loom
 			return index;
 		};
 
-		bool InJob(DWORD process, HANDLE job)
-		{
-			const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
-
-			if (handle == nullptr)
-				return false;
-
-			BOOL inside = FALSE;
-			const BOOL asked = IsProcessInJob(handle, job, &inside);
-			CloseHandle(handle);
-
-			return asked && inside;
-		};
-
 		#pragma endregion
 	};
 
 	#pragma region ConsoleGuard
 
-	Process::ConsoleGuard::ConsoleGuard(void* job, void* desktop, std::function<bool(unsigned long process)> shown)
+	Process::ConsoleGuard::ConsoleGuard(
+		void* job,
+		void* desktop,
+		std::function<bool(unsigned long process)> shown,
+		std::function<void(const std::string& line)> log,
+		std::optional<Process::Marker> marker)
 		: m_job(job)
 		, m_shown(std::move(shown))
+		, m_log(std::move(log))
 	{
+		if (marker)
+			m_markers.push_back(*marker);
+
+		Learn();
+
 		std::promise<DWORD> ready;
 		std::future<DWORD> id = ready.get_future();
 
@@ -218,6 +228,8 @@ namespace Loom
 
 	Process::ConsoleGuard::~ConsoleGuard()
 	{
+		End();
+
 		if (m_thread != no_thread)
 			PostThreadMessageW(m_thread, WM_QUIT, 0, 0);
 
@@ -257,6 +269,8 @@ namespace Loom
 
 		const UINT_PTR timer = SetTimer(nullptr, 0, expire_step_ms, nullptr);
 
+		Sweep();
+
 		EnumWindows(
 			[](HWND window, LPARAM guard)
 			{
@@ -269,7 +283,12 @@ namespace Loom
 		while (GetMessageW(&message, nullptr, 0, 0) > 0)
 		{
 			if (message.message == WM_TIMER && message.hwnd == nullptr)
+			{
 				Settle();
+
+				if (++m_tick % sweep_ticks == 0)
+					Sweep();
+			};
 
 			TranslateMessage(&message);
 			DispatchMessageW(&message);
@@ -288,6 +307,9 @@ namespace Loom
 		wchar_t name[class_capacity]{ };
 
 		if (GetClassNameW(handle, name, (int)class_capacity) <= 0)
+			return;
+
+		if (ConcealEscaped(window))
 			return;
 
 		if (std::wcscmp(name, terminal_class) == 0)
@@ -324,7 +346,7 @@ namespace Loom
 		DWORD owner = 0;
 		GetWindowThreadProcessId((HWND)window, &owner);
 
-		if (!m_shown && Loom::InJob(owner, (HANDLE)m_job))
+		if (!m_shown && MemberId(owner))
 			return true;
 
 		return Judge(window, ParentsOfAll()).ours;
@@ -342,8 +364,23 @@ namespace Loom
 				return concealed.window == window;
 			});
 
-		if (!known)
-			m_hidden.push_back({ window, terminal });
+		if (known)
+			return;
+
+		m_hidden.push_back({ window, terminal });
+
+		if (!m_log)
+			return;
+
+		DWORD owner = 0;
+		GetWindowThreadProcessId((HWND)window, &owner);
+
+		wchar_t name[class_capacity]{ };
+		wchar_t title[title_capacity]{ };
+		GetClassNameW((HWND)window, name, (int)class_capacity);
+		GetWindowTextW((HWND)window, title, (int)title_capacity);
+
+		Note("hid window of class " + Text::Narrow(name) + " titled \"" + Text::Narrow(title) + "\", owned by " + Describe(owner));
 	};
 
 	void Process::ConsoleGuard::Hold(void* window)
@@ -503,14 +540,14 @@ namespace Loom
 		};
 
 		std::vector<DWORD> chain{ owner };
-		const bool ownerInJob = Loom::InJob(owner, (HANDLE)m_job);
-		const bool parentInJob = Loom::InJob(parentOf(owner), (HANDLE)m_job);
+		const bool ownerInJob = MemberId(owner);
+		const bool parentInJob = MemberId(parentOf(owner));
 
 		for (DWORD next = parentOf(owner);
 			next != 0
 				&& chain.size() < ancestry_depth_cap
 				&& std::find(chain.begin(), chain.end(), next) == chain.end()
-				&& Loom::InJob(next, (HANDLE)m_job);
+				&& MemberId(next);
 			next = parentOf(next))
 			chain.push_back(next);
 
@@ -613,9 +650,8 @@ namespace Loom
 				if (!DuplicateHandle(source, list.entries[index].value, GetCurrentProcess(), &copy, PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0))
 					continue;
 
-				BOOL inside = FALSE;
 				const DWORD process = GetProcessId(copy);
-				const bool member = process != 0 && IsProcessInJob(copy, (HANDLE)m_job, &inside) && inside;
+				const bool member = process != 0 && Member(copy);
 				CloseHandle(copy);
 
 				if (member && std::find(clients.begin(), clients.end(), process) == clients.end())
@@ -642,6 +678,398 @@ namespace Loom
 		const Link link = Inspect(terminal);
 
 		return link.linked && !link.claimed && !link.foreign;
+	};
+
+	bool Process::ConsoleGuard::Learned(const Process::Marker& marker) const
+	{
+		const std::lock_guard lock(m_mutex);
+
+		return std::any_of(
+			m_markers.begin(),
+			m_markers.end(),
+			[&marker](const Process::Marker& known)
+			{
+				return Process::SameLaunch(known, marker);
+			});
+	};
+
+	void Process::ConsoleGuard::Learn()
+	{
+		std::vector<char> buffer(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + job_process_capacity * sizeof(ULONG_PTR));
+		const JOBOBJECT_BASIC_PROCESS_ID_LIST& list = *(const JOBOBJECT_BASIC_PROCESS_ID_LIST*)buffer.data();
+
+		if (!QueryInformationJobObject((HANDLE)m_job, JobObjectBasicProcessIdList, buffer.data(), (DWORD)buffer.size(), nullptr)
+			&& GetLastError() != ERROR_MORE_DATA)
+			return;
+
+		for (DWORD index = 0; index < list.NumberOfProcessIdsInList; index++)
+		{
+			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)list.ProcessIdList[index]);
+
+			if (process == nullptr)
+				continue;
+
+			BOOL inside = FALSE;
+			const bool member = IsProcessInJob(process, (HANDLE)m_job, &inside) && inside;
+			const std::optional<Process::Marker> marker = member ? Process::MarkerOfProcess(process) : std::nullopt;
+			CloseHandle(process);
+
+			if (marker && !Learned(*marker))
+			{
+				const std::lock_guard lock(m_mutex);
+				m_markers.push_back(*marker);
+			};
+		};
+	};
+
+	bool Process::ConsoleGuard::Member(void* process) const
+	{
+		BOOL inside = FALSE;
+
+		if (IsProcessInJob((HANDLE)process, (HANDLE)m_job, &inside) && inside)
+			return true;
+
+		const std::optional<Process::Marker> marker = Process::MarkerOfProcess(process);
+
+		return marker && Learned(*marker);
+	};
+
+	bool Process::ConsoleGuard::MemberId(unsigned long id) const
+	{
+		const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+
+		if (process == nullptr)
+			return false;
+
+		const bool member = Member(process);
+		CloseHandle(process);
+
+		return member;
+	};
+
+	void Process::ConsoleGuard::Refresh()
+	{
+		const std::vector<Process::Listed> listed = Process::List();
+
+		if (listed.empty())
+			return;
+
+		const DWORD own = GetCurrentProcessId();
+		const std::lock_guard lock(m_seenMutex);
+		std::map<Seen, std::optional<Process::Marker>> current;
+
+		for (const Process::Listed& item : listed)
+		{
+			if (item.id == own || item.id == 0)
+				continue;
+
+			const Seen key{ item.id, item.created };
+			const auto known = m_seen.find(key);
+
+			if (known != m_seen.end())
+			{
+				current.insert(m_seen.extract(known));
+				continue;
+			};
+
+			std::optional<Process::Marker> marker;
+			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, item.id);
+
+			if (process != nullptr)
+			{
+				if (Process::StartTime(process) == item.created)
+					marker = Process::MarkerOfProcess(process);
+
+				CloseHandle(process);
+			};
+
+			current.emplace(key, marker);
+		};
+
+		m_seen.swap(current);
+	};
+
+	std::vector<Process::ConsoleGuard::Marked> Process::ConsoleGuard::LearnedProcesses() const
+	{
+		std::vector<Marked> marked;
+
+		{
+			const std::lock_guard lock(m_seenMutex);
+
+			for (const auto& [key, marker] : m_seen)
+				if (marker)
+					marked.push_back({ key.first, key.second, *marker });
+		};
+
+		std::erase_if(
+			marked,
+			[this](const Marked& found)
+			{
+				return !Learned(found.marker);
+			});
+
+		return marked;
+	};
+
+	std::optional<Process::Marker> Process::ConsoleGuard::Cached(void* process)
+	{
+		const Seen key{ GetProcessId((HANDLE)process), Process::StartTime(process) };
+		const std::lock_guard lock(m_seenMutex);
+		const auto known = m_seen.find(key);
+
+		if (known != m_seen.end())
+			return known->second;
+
+		return m_seen.emplace(key, Process::MarkerOfProcess(process)).first->second;
+	};
+
+	bool Process::ConsoleGuard::Escaped(void* process, Process::Marker& marker)
+	{
+		const std::optional<Process::Marker> found = Cached(process);
+
+		if (!found || !Learned(*found))
+			return false;
+
+		marker = *found;
+
+		BOOL inside = FALSE;
+
+		if (!IsProcessInJob((HANDLE)process, (HANDLE)m_job, &inside) || !inside)
+			return true;
+
+		const DWORD id = GetProcessId((HANDLE)process);
+		const int64_t start = Process::StartTime(process);
+		const std::lock_guard lock(m_mutex);
+
+		return std::any_of(
+			m_escapees.begin(),
+			m_escapees.end(),
+			[id, start](const Escapee& escapee)
+			{
+				return escapee.adopted && escapee.id == id && escapee.start == start;
+			});
+	};
+
+	void Process::ConsoleGuard::Note(const std::string& line) const
+	{
+		if (!m_log)
+			return;
+
+		const std::lock_guard lock(m_logMutex);
+		m_log(line);
+	};
+
+	std::string Process::ConsoleGuard::Describe(unsigned long id) const
+	{
+		std::string text = "pid " + std::to_string(id);
+		const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+
+		if (process == nullptr)
+			return text;
+
+		wchar_t image[image_capacity]{ };
+		DWORD length = (DWORD)image_capacity;
+
+		if (QueryFullProcessImageNameW(process, 0, image, &length))
+			text += " " + Text::Narrow(image);
+
+		const std::wstring line = CommandLineOf(process);
+
+		if (!line.empty())
+			text += " command line " + Text::Narrow(line);
+
+		const std::unordered_map<DWORD, DWORD> parents = ParentsOfAll();
+		const auto parent = parents.find(id);
+
+		if (parent != parents.end())
+			text += " parent pid " + std::to_string(parent->second);
+
+		const std::optional<Process::Marker> marker = Process::MarkerOfProcess(process);
+
+		if (marker)
+			text += " (" + Process::MarkerText(*marker) + ")";
+
+		CloseHandle(process);
+
+		return text;
+	};
+
+	bool Process::ConsoleGuard::ConcealEscaped(void* window)
+	{
+		const HWND handle = (HWND)window;
+
+		if (!IsWindowVisible(handle) || GetAncestor(handle, GA_PARENT) != GetDesktopWindow())
+			return false;
+
+		DWORD owner = 0;
+		GetWindowThreadProcessId(handle, &owner);
+
+		if (owner == GetCurrentProcessId())
+			return false;
+
+		const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner);
+
+		if (process == nullptr)
+			return false;
+
+		Process::Marker marker;
+		const bool escaped = Escaped(process, marker);
+		CloseHandle(process);
+
+		if (!escaped || (m_shown && Judge(window, ParentsOfAll()).claimed))
+			return false;
+
+		Conceal(window, false);
+
+		return true;
+	};
+
+	void Process::ConsoleGuard::Adopt()
+	{
+		const std::lock_guard adopting(m_adoptMutex);
+
+		{
+			const std::lock_guard lock(m_mutex);
+
+			if (m_ended)
+				return;
+		};
+
+		Refresh();
+
+		for (const Marked& found : LearnedProcesses())
+		{
+			if (found.marker.kind != Process::contained_kind)
+				continue;
+
+			const DWORD id = found.id;
+			const HANDLE process = OpenProcess(adopt_rights, FALSE, id);
+
+			if (process == nullptr)
+				continue;
+
+			BOOL inside = FALSE;
+			const int64_t start = Process::StartTime(process);
+
+			if (start != found.created || (IsProcessInJob(process, (HANDLE)m_job, &inside) && inside))
+			{
+				CloseHandle(process);
+				continue;
+			};
+
+			if (AssignProcessToJobObject((HANDLE)m_job, process))
+			{
+				{
+					const std::lock_guard lock(m_mutex);
+					m_escapees.push_back({ id, nullptr, start, true });
+				};
+
+				Note("adopted into the job " + Describe(id));
+				CloseHandle(process);
+				continue;
+			};
+
+			const DWORD why = GetLastError();
+			const std::lock_guard lock(m_mutex);
+			const bool kept = std::any_of(
+				m_escapees.begin(),
+				m_escapees.end(),
+				[id, start](const Escapee& escapee)
+				{
+					return !escapee.adopted && escapee.id == id && escapee.start == start;
+				});
+
+			if (kept)
+			{
+				CloseHandle(process);
+				continue;
+			};
+
+			m_escapees.push_back({ id, process, start, false });
+			Note("could not adopt, will end it with the guard (error " + std::to_string(why) + ") " + Describe(id));
+		};
+	};
+
+	void Process::ConsoleGuard::Sweep()
+	{
+		Learn();
+		Adopt();
+
+		EnumWindows(
+			[](HWND window, LPARAM guard)
+			{
+				((ConsoleGuard*)guard)->ConcealEscaped(window);
+
+				return TRUE;
+			},
+			(LPARAM)this);
+	};
+
+	void Process::ConsoleGuard::End()
+	{
+		{
+			const std::lock_guard lock(m_mutex);
+
+			if (m_ended)
+				return;
+
+			m_ended = true;
+		};
+
+		const std::lock_guard adopting(m_adoptMutex);
+
+		Learn();
+
+		std::vector<Escapee> kept;
+
+		{
+			const std::lock_guard lock(m_mutex);
+			kept.swap(m_escapees);
+		};
+
+		std::vector<DWORD> adopted;
+
+		for (const Escapee& escapee : kept)
+		{
+			if (escapee.adopted)
+			{
+				adopted.push_back(escapee.id);
+				continue;
+			};
+
+			Note("ended " + Describe(escapee.id));
+
+			if (Process::StartTime(escapee.handle) == escapee.start && TerminateProcess(escapee.handle, 0))
+				WaitForSingleObject(escapee.handle, end_wait_ms);
+
+			CloseHandle(escapee.handle);
+		};
+
+		Refresh();
+
+		for (const Marked& found : LearnedProcesses())
+		{
+			if (found.marker.kind != Process::contained_kind)
+				continue;
+
+			const HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, found.id);
+
+			if (process == nullptr)
+				continue;
+
+			BOOL inside = FALSE;
+			const bool heldByJob = IsProcessInJob(process, (HANDLE)m_job, &inside) && inside && std::find(adopted.begin(), adopted.end(), found.id) == adopted.end();
+
+			if (Process::StartTime(process) == found.created && !heldByJob)
+			{
+				Note("ended " + Describe(found.id));
+
+				if (TerminateProcess(process, 0))
+					WaitForSingleObject(process, end_wait_ms);
+			};
+
+			CloseHandle(process);
+		};
 	};
 
 	void __stdcall Process::ConsoleGuard::OnEvent(
