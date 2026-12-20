@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -943,11 +944,21 @@ namespace
 		DWORD size = 0;
 		GetTokenInformation(token, TokenDefaultDacl, nullptr, 0, &size);
 
-		std::vector<BYTE> dacl(size);
-		const bool read = size > 0 && GetTokenInformation(token, TokenDefaultDacl, dacl.data(), size, &size);
+		std::vector<BYTE> information(size);
+		const bool read = size > 0 && GetTokenInformation(token, TokenDefaultDacl, information.data(), size, &size);
 		CloseHandle(token);
 
-		return read ? dacl : std::vector<BYTE>{ };
+		if (!read)
+			return { };
+
+		const PACL acl = reinterpret_cast<const TOKEN_DEFAULT_DACL*>(information.data())->DefaultDacl;
+
+		if (acl == nullptr)
+			return { };
+
+		const BYTE* const start = reinterpret_cast<const BYTE*>(acl);
+
+		return std::vector<BYTE>(start, start + acl->AclSize);
 	};
 
 	HANDLE EscapeFrom(const Scene& scene, HANDLE agent, const wchar_t* line, DWORD flags)
@@ -957,6 +968,7 @@ namespace
 		if (dacl.empty())
 			return nullptr;
 
+		TOKEN_DEFAULT_DACL inheritedDacl{ reinterpret_cast<PACL>(dacl.data()) };
 		std::wstring command = line;
 		std::wstring desktopName = scene.name;
 
@@ -971,7 +983,7 @@ namespace
 
 		HANDLE token = nullptr;
 		const bool inherited = OpenProcessToken(information.hProcess, TOKEN_ADJUST_DEFAULT, &token)
-			&& SetTokenInformation(token, TokenDefaultDacl, dacl.data(), static_cast<DWORD>(dacl.size()));
+			&& SetTokenInformation(token, TokenDefaultDacl, &inheritedDacl, sizeof(inheritedDacl));
 
 		if (token)
 			CloseHandle(token);
@@ -1020,6 +1032,31 @@ namespace
 
 		return std::filesystem::path(system) / power_shell;
 	};
+};
+
+TEST_CASE("The default DACL an escapee inherits is a whole ACL of its own, the same as the token's")
+{
+	const std::vector<BYTE> dacl = DefaultDacl(GetCurrentProcess());
+	REQUIRE_FALSE(dacl.empty());
+
+	const PACL copied = reinterpret_cast<PACL>(const_cast<BYTE*>(dacl.data()));
+	CHECK(IsValidAcl(copied));
+	CHECK(copied->AclSize == dacl.size());
+
+	HANDLE token = nullptr;
+	REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token));
+
+	DWORD size = 0;
+	GetTokenInformation(token, TokenDefaultDacl, nullptr, 0, &size);
+	std::vector<BYTE> information(size);
+	const bool read = GetTokenInformation(token, TokenDefaultDacl, information.data(), size, &size);
+	CloseHandle(token);
+	REQUIRE(read);
+
+	const PACL original = reinterpret_cast<const TOKEN_DEFAULT_DACL*>(information.data())->DefaultDacl;
+	REQUIRE(original != nullptr);
+	REQUIRE(original->AclSize == dacl.size());
+	CHECK(std::memcmp(original, dacl.data(), dacl.size()) == 0);
 };
 
 TEST_CASE("A ConsoleGuard hides the console window of a process an agent started outside its job")
