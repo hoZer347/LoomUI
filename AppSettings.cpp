@@ -103,7 +103,7 @@ namespace Loom
 		std::vector<std::string> remembered{ folder };
 
 		for (const std::string& kept : folders)
-			if (remembered.size() < MostFolders && !SameFolder(kept, folder))
+			if (!SameFolder(kept, folder))
 				remembered.push_back(kept);
 
 		return remembered;
@@ -116,7 +116,9 @@ namespace Loom
 		std::vector<std::string> recent;
 
 		for (const std::string& folder : folders)
-			if (IsFolder(folder) && !SameFolder(folder, current))
+			if (recent.size() < MostFolders
+				&& IsFolder(folder)
+				&& !SameFolder(folder, current))
 				recent.push_back(folder);
 
 		return recent;

@@ -43,12 +43,12 @@ namespace Loom
 			const std::filesystem::path& file,
 			const std::vector<std::string>& entries);
 
-		// folder first, then the others in order without it, up to MostFolders.
+		// folder first, then the others in order without it, none dropped.
 		static std::vector<std::string> Remember(
 			const std::vector<std::string>& folders,
 			const std::string& folder);
 
-		// The remembered folders that exist and are not the current one.
+		// The remembered folders that exist and are not the current one, up to MostFolders.
 		static std::vector<std::string> Recent(
 			const std::vector<std::string>& folders,
 			const std::string& current);
