@@ -532,11 +532,27 @@ namespace Loom
 		DWORD owner = 0;
 		GetWindowThreadProcessId((HWND)window, &owner);
 
-		const auto parentOf = [&parents](DWORD process)
-		{
-			const auto found = parents.find(process);
+		std::unordered_map<unsigned long, int64_t> starts;
 
-			return found != parents.end() ? found->second : 0;
+		const auto startOf = [&starts](unsigned long process) -> int64_t
+		{
+			const auto known = starts.find(process);
+
+			if (known != starts.end())
+				return known->second;
+
+			const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
+			const int64_t start = handle != nullptr ? Process::StartTime(handle) : 0;
+
+			if (handle != nullptr)
+				CloseHandle(handle);
+
+			return starts.emplace(process, start).first->second;
+		};
+
+		const auto parentOf = [&parents, &startOf](DWORD process) -> DWORD
+		{
+			return Process::TrueParentOf(process, parents, startOf);
 		};
 
 		std::vector<DWORD> chain{ owner };

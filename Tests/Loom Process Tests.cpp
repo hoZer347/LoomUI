@@ -24,6 +24,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #define NOMINMAX
@@ -1132,6 +1133,35 @@ TEST_SUITE("Loom Process")
 			CHECK(WaitForSingleObject(process, wait_limit_ms) == WAIT_OBJECT_0);
 			CloseHandle(process);
 		};
+	};
+
+	TEST_CASE("a recorded parent that started after its child is another process with a reused id")
+	{
+		constexpr unsigned long parent = 100;
+		constexpr unsigned long child = 104;
+		constexpr unsigned long orphan = 108;
+		constexpr int64_t early = 1;
+		constexpr int64_t late = 2;
+		constexpr int64_t unreadable = 0;
+		const std::unordered_map<unsigned long, unsigned long> parents{ { child, parent } };
+
+		const auto parentOf = [&parents](unsigned long process, int64_t parentStart, int64_t childStart)
+		{
+			return Process::TrueParentOf(
+				process,
+				parents,
+				[parentStart, childStart](unsigned long id)
+				{
+					return id == parent ? parentStart : childStart;
+				});
+		};
+
+		CHECK(parentOf(child, late, early) == 0);
+		CHECK(parentOf(child, early, late) == parent);
+		CHECK(parentOf(child, early, early) == parent);
+		CHECK(parentOf(child, unreadable, early) == parent);
+		CHECK(parentOf(child, late, unreadable) == parent);
+		CHECK(parentOf(orphan, early, late) == 0);
 	};
 
 	TEST_CASE("a detached start works in the folder given, and carries its exit code")

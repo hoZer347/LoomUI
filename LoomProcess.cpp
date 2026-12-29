@@ -481,6 +481,22 @@ namespace Loom
 		return (int64_t)(((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime);
 	};
 
+	unsigned long Process::TrueParentOf(
+		unsigned long process,
+		const std::unordered_map<unsigned long, unsigned long>& parents,
+		const std::function<int64_t(unsigned long)>& startOf)
+	{
+		const auto found = parents.find(process);
+
+		if (found == parents.end() || found->second == 0)
+			return 0;
+
+		const int64_t childStart = startOf(process);
+		const int64_t parentStart = childStart != 0 ? startOf(found->second) : 0;
+
+		return parentStart != 0 && parentStart > childStart ? 0 : found->second;
+	};
+
 	bool Process::Alive(uint32_t id, int64_t startTime)
 	{
 		return AliveAll({ { id, startTime } }).front();

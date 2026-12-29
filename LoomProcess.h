@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,12 @@ namespace Loom
 
 		// When the process started, in file time ticks, or 0 if that cannot be read.
 		static int64_t StartTime(void* process);
+
+		// The recorded parent of the process, or 0 when it has none or that one started later: Windows reuses the id of a parent that ended.
+		static unsigned long TrueParentOf(
+			unsigned long process,
+			const std::unordered_map<unsigned long, unsigned long>& parents,
+			const std::function<int64_t(unsigned long)>& startOf);
 
 		struct Listed
 		{
