@@ -2,13 +2,17 @@
 
 #include "Files.h"
 #include "Testing/Access.h"
+#include "Testing/MidReplace.h"
 #include "Testing/TempFolder.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <iterator>
+#include <latch>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,6 +25,7 @@
 #include <Windows.h>
 #include <sddl.h>
 
+using Loom::Testing::MidReplace;
 using Loom::Testing::ReadBytes;
 using Loom::Testing::TempFolder;
 using Loom::Testing::WriteBytes;
@@ -41,6 +46,7 @@ namespace
 	constexpr std::chrono::milliseconds release_after{ 20 };
 	constexpr std::chrono::minutes aged{ 10 };
 	constexpr int patient_attempts = 2000;
+	constexpr std::chrono::milliseconds unheld_limit{ 500 };
 
 	std::string PartialOf(const std::filesystem::path& file)
 	{
@@ -582,6 +588,131 @@ TEST_SUITE("Loom Files")
 
 		CHECK_FALSE(std::filesystem::exists(one));
 		CHECK_FALSE(std::filesystem::exists(two));
+	};
+
+	#pragma endregion
+
+	#pragma region Replacing
+
+	TEST_CASE("a file gone for the moment it is replaced still reads, lists and has its time")
+	{
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "record.json";
+		WriteAged(file, "first\nsecond");
+
+		SUBCASE("read whole")
+		{
+			const MidReplace replacing(file);
+			CHECK(Files::ReadWhole(file) == "first\nsecond");
+		};
+
+		SUBCASE("read as lines")
+		{
+			const MidReplace replacing(file);
+			CHECK(Files::ReadLines(file) == std::vector<std::string>{ "first", "second" });
+		};
+
+		SUBCASE("its written time")
+		{
+			const std::filesystem::file_time_type written = std::filesystem::last_write_time(file);
+			const MidReplace replacing(file);
+			CHECK(Files::WrittenAt(file) == written);
+		};
+
+		SUBCASE("the folder listed")
+		{
+			const MidReplace replacing(file);
+			const std::vector<std::filesystem::directory_entry> entries = Files::List(scratch.folder);
+
+			REQUIRE(entries.size() == 1);
+			CHECK(entries.front().path() == file);
+		};
+
+		SUBCASE("a folder cache")
+		{
+			Cache cache(record_extension, no_share, no_settle);
+			Counted counted;
+			REQUIRE(cache.Scan(scratch.folder, All, counted.Parse(), false).size() == 1);
+
+			const MidReplace replacing(file);
+			CHECK(cache.Scan(scratch.folder, All, counted.Parse(), false) == std::vector<std::string>{ "first\nsecond" });
+		};
+
+		SUBCASE("the folder spelt another way")
+		{
+			std::wstring upper = scratch.folder.wstring();
+			CharUpperW(upper.data());
+
+			const MidReplace replacing(file);
+			CHECK(Files::ReadWhole(std::filesystem::path(upper) / "." / "record.json") == "first\nsecond");
+		};
+	};
+
+	TEST_CASE("a file that is not there is missing, and a hold on another folder delays nobody")
+	{
+		const TempFolder scratch;
+		const TempFolder other;
+		const std::filesystem::path file = other.folder / "record.json";
+		WriteBytes(file, "text");
+
+		std::latch held(1);
+		std::latch finished(1);
+		std::thread holder([&scratch, &held, &finished]()
+			{
+				const Files::ReplaceHold hold(scratch.folder);
+				held.count_down();
+				finished.wait();
+			});
+		held.wait();
+
+		const auto began = std::chrono::steady_clock::now();
+
+		CHECK(Files::ReadWhole(other.folder / "missing.json").empty());
+		CHECK_FALSE(Files::WrittenAt(other.folder / "missing.json"));
+		CHECK(Files::List(other.folder / "missing").empty());
+		CHECK(Files::List(other.folder).size() == 1);
+		CHECK(Files::WriteAtomic(file, "newer"));
+		CHECK(std::chrono::steady_clock::now() - began < unheld_limit);
+
+		finished.count_down();
+		holder.join();
+	};
+
+	TEST_CASE("an atomic write moves its file into place only once the folder's hold is let go")
+	{
+		const TempFolder scratch;
+		const std::filesystem::path file = scratch.folder / "record.json";
+		WriteBytes(file, "old");
+
+		std::latch held(1);
+		std::string during;
+		std::thread holder([&scratch, &file, &held, &during]()
+			{
+				const Files::ReplaceHold hold(scratch.folder);
+				held.count_down();
+				std::this_thread::sleep_for(release_after);
+				during = ReadBytes(file);
+			});
+		held.wait();
+
+		CHECK(Files::WriteAtomic(file, "new"));
+		holder.join();
+
+		CHECK(during == "old");
+		CHECK(ReadBytes(file) == "new");
+	};
+
+	TEST_CASE("a hold is taken again by the thread that has it, and one left by a thread that ended blocks nobody")
+	{
+		const TempFolder scratch;
+		alignas(Files::ReplaceHold) std::byte abandoned[sizeof(Files::ReplaceHold)];
+		std::thread([&scratch, &abandoned]() { new (abandoned) Files::ReplaceHold(scratch.folder); }).join();
+
+		const auto began = std::chrono::steady_clock::now();
+		const Files::ReplaceHold outer(scratch.folder);
+		const Files::ReplaceHold inner(scratch.folder);
+
+		CHECK(std::chrono::steady_clock::now() - began < unheld_limit);
 	};
 
 	#pragma endregion

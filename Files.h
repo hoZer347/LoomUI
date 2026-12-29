@@ -130,6 +130,32 @@ namespace Loom::Files
 	int64_t EpochMilliseconds(std::chrono::system_clock::time_point time);
 
 	/**
+	* Loom::Files::ReplaceHold
+	* - While it lives, no WriteAtomic of this user's session moves a file into place in the folder
+	* - A reader holds it before it believes a file is missing, as a file being replaced cannot be opened or listed for a moment
+	* - Waits a bounded time, then goes on without it; the system drops it if the holder's process dies
+	*/
+	struct ReplaceHold final
+	{
+		explicit ReplaceHold(const std::filesystem::path& folder);
+		ReplaceHold(const ReplaceHold&) = delete;
+		ReplaceHold& operator=(const ReplaceHold&) = delete;
+		ReplaceHold(ReplaceHold&&) = delete;
+		ReplaceHold& operator=(ReplaceHold&&) = delete;
+		~ReplaceHold();
+
+	private:
+		void* m_mutex = nullptr;
+		bool m_taken = false;
+	};
+
+	// The folder's entries, listed under a ReplaceHold so none is missed while replaced. Empty when it cannot be listed.
+	std::vector<std::filesystem::directory_entry> List(const std::filesystem::path& folder);
+
+	// The file's last write time, even while it is replaced. Nothing when there is no such file.
+	std::optional<std::filesystem::file_time_type> WrittenAt(const std::filesystem::path& file);
+
+	/**
 	* Loom::Files::LockFile
 	* - Holds a file open, and deletes it on close, for as long as it lives
 	* - A file already held by another lock leaves this one false
@@ -289,7 +315,7 @@ namespace Loom::Files
 
 			scan.listing.clear();
 
-			for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(folder, code))
+			for (const std::filesystem::directory_entry& entry : List(folder))
 				if (entry.path().extension() == m_extension)
 					scan.listing.push_back({ entry.path(), entry.last_write_time(code), entry.file_size(code) });
 

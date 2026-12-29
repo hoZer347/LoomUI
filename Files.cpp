@@ -1,7 +1,9 @@
 #include "Files.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <system_error>
 #include <string>
 #include <string_view>
@@ -30,18 +32,41 @@ namespace Loom::Files
 		constexpr std::wstring_view sid_prefix = L"S-1-";
 		constexpr DWORD read_chunk = 1 << 16;
 		constexpr char line_feed = '\n';
+
+		constexpr DWORD replace_hold_wait = 1000;
+		constexpr std::wstring_view replace_mutex_prefix = L"Local\\Loom.Files.Replace.";
+		constexpr uint64_t fnv_offset = 14695981039346656037ull;
+		constexpr uint64_t fnv_prime = 1099511628211ull;
+		constexpr unsigned byte_mask = 0xFF;
+		constexpr unsigned byte_bits = 8;
+		constexpr int hash_digits = 16;
+		constexpr int nibble_bits = 4;
+		constexpr uint64_t nibble_mask = 0xF;
 	};
 
 	std::string ReadWhole(const std::filesystem::path& file)
 	{
-		const HANDLE handle = CreateFileW(
-			file.c_str(),
-			GENERIC_READ,
-			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-			nullptr,
-			OPEN_EXISTING,
-			FILE_ATTRIBUTE_NORMAL,
-			nullptr);
+		const auto open = [&file]()
+		{
+			return CreateFileW(
+				file.c_str(),
+				GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+		};
+
+		HANDLE handle = open();
+
+		// A file being replaced opens as missing, or as denied when its old copy is deleted during the open.
+		if (const DWORD error = GetLastError(); handle == INVALID_HANDLE_VALUE
+			&& (error == ERROR_FILE_NOT_FOUND || error == ERROR_ACCESS_DENIED))
+		{
+			const ReplaceHold hold(file.parent_path());
+			handle = open();
+		};
 
 		if (handle == INVALID_HANDLE_VALUE)
 			return { };
@@ -411,13 +436,25 @@ namespace Loom::Files
 		{
 			const DWORD flags = MOVEFILE_WRITE_THROUGH | (how.replace ? MOVEFILE_REPLACE_EXISTING : 0);
 
-			if (how.replace && ReplaceUnderReaders(partial, file))
+			bool moved = false;
+			DWORD error = ERROR_SUCCESS;
+
+			{
+				const ReplaceHold hold(file.parent_path());
+
+				moved = how.replace && ReplaceUnderReaders(partial, file);
+
+				if (!moved)
+				{
+					moved = MoveFileExW(partial.c_str(), file.c_str(), flags);
+					error = GetLastError();
+				};
+			};
+
+			if (moved)
 				return true;
 
-			if (MoveFileExW(partial.c_str(), file.c_str(), flags))
-				return true;
-
-			if (!how.replace && GetLastError() == ERROR_ALREADY_EXISTS)
+			if (!how.replace && error == ERROR_ALREADY_EXISTS)
 				break;
 
 			if (attempt + 1 < how.attempts)
@@ -437,6 +474,82 @@ namespace Loom::Files
 	int64_t EpochMilliseconds(std::chrono::system_clock::time_point time)
 	{
 		return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+	};
+
+	ReplaceHold::ReplaceHold(const std::filesystem::path& folder)
+	{
+		std::error_code code;
+		std::wstring name = std::filesystem::absolute(folder, code).lexically_normal().wstring();
+
+		while (!name.empty() && (name.back() == L'\\' || name.back() == L'/'))
+			name.pop_back();
+
+		uint64_t hash = fnv_offset;
+
+		for (const wchar_t each : name)
+		{
+			const uint16_t unit = static_cast<uint16_t>(std::towlower(each));
+
+			hash = (hash ^ (unit & byte_mask)) * fnv_prime;
+			hash = (hash ^ (unit >> byte_bits)) * fnv_prime;
+		};
+
+		std::wstring mutexName(replace_mutex_prefix);
+
+		for (int nibble = hash_digits - 1; nibble >= 0; nibble--)
+			mutexName += L"0123456789abcdef"[(hash >> (nibble * nibble_bits)) & nibble_mask];
+
+		const HANDLE handle = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+
+		if (handle == nullptr)
+			return;
+
+		m_mutex = handle;
+
+		const DWORD waited = WaitForSingleObject(handle, replace_hold_wait);
+		m_taken = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
+	};
+
+	ReplaceHold::~ReplaceHold()
+	{
+		if (m_mutex == nullptr)
+			return;
+
+		if (m_taken)
+			ReleaseMutex(m_mutex);
+
+		CloseHandle(m_mutex);
+	};
+
+	std::vector<std::filesystem::directory_entry> List(const std::filesystem::path& folder)
+	{
+		std::vector<std::filesystem::directory_entry> entries;
+		std::error_code code;
+		const ReplaceHold hold(folder);
+
+		std::filesystem::directory_iterator each(folder.empty() ? std::filesystem::path(".") : folder, code);
+
+		for (; !code && each != std::filesystem::directory_iterator(); each.increment(code))
+			entries.push_back(*each);
+
+		return entries;
+	};
+
+	std::optional<std::filesystem::file_time_type> WrittenAt(const std::filesystem::path& file)
+	{
+		std::error_code code;
+		std::filesystem::file_time_type written = std::filesystem::last_write_time(file, code);
+
+		if (!code)
+			return written;
+
+		const ReplaceHold hold(file.parent_path());
+		written = std::filesystem::last_write_time(file, code);
+
+		if (code)
+			return std::nullopt;
+
+		return written;
 	};
 
 	LockFile::LockFile(const std::filesystem::path& file)
