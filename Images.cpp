@@ -1052,7 +1052,23 @@ namespace Loom::Images
 		constexpr std::string_view bitmap_mark = "BM";
 		constexpr std::string_view mp4_mark = "ftyp";
 		constexpr std::string_view webm_mark = "\x1A\x45\xDF\xA3";
+		constexpr std::string_view m4a_brand = "M4A ";
+		constexpr std::string_view m4b_brand = "M4B ";
+		constexpr std::string_view riff_mark = "RIFF";
+		constexpr std::string_view wave_mark = "WAVE";
+		constexpr std::string_view id3_mark = "ID3";
+		constexpr std::string_view flac_mark = "fLaC";
+		constexpr std::string_view ogg_mark = "OggS";
+		constexpr std::string_view asf_mark = "\x30\x26\xB2\x75";
 		constexpr size_t mp4_offset = 4;
+		constexpr size_t brand_offset = 8;
+		constexpr size_t brand_length = 4;
+		constexpr size_t frame_length = 2;
+		constexpr uint8_t frame_sync = 0xFF;
+		constexpr uint8_t mp3_mask = 0xE6;
+		constexpr uint8_t mp3_sync = 0xE2;
+		constexpr uint8_t aac_mask = 0xF6;
+		constexpr uint8_t aac_sync = 0xF0;
 
 		if (const std::string_view media = MediaOf(bytes); !media.empty())
 			return ExtensionOf(media);
@@ -1064,7 +1080,37 @@ namespace Loom::Images
 			return ".webm";
 
 		if (bytes.size() >= mp4_offset + mp4_mark.size() && bytes.substr(mp4_offset, mp4_mark.size()) == mp4_mark)
-			return ".mp4";
+		{
+			const std::string_view brand = bytes.size() >= brand_offset + brand_length ? bytes.substr(brand_offset, brand_length) : std::string_view();
+
+			return brand == m4a_brand || brand == m4b_brand ? ".m4a" : ".mp4";
+		};
+
+		if (bytes.starts_with(riff_mark) && bytes.size() >= brand_offset + wave_mark.size() && bytes.substr(brand_offset, wave_mark.size()) == wave_mark)
+			return ".wav";
+
+		if (bytes.starts_with(id3_mark))
+			return ".mp3";
+
+		if (bytes.starts_with(flac_mark))
+			return ".flac";
+
+		if (bytes.starts_with(ogg_mark))
+			return ".ogg";
+
+		if (bytes.starts_with(asf_mark))
+			return ".wmv";
+
+		if (bytes.size() >= frame_length && (uint8_t)bytes[0] == frame_sync)
+		{
+			const uint8_t second = (uint8_t)bytes[1];
+
+			if ((second & mp3_mask) == mp3_sync)
+				return ".mp3";
+
+			if ((second & aac_mask) == aac_sync)
+				return ".aac";
+		};
 
 		return { };
 	};

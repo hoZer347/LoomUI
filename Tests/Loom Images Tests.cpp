@@ -562,4 +562,34 @@ TEST_SUITE("Loom Images")
 		CHECK(Images::ExtensionOfContent("MZ").empty());
 		CHECK(Images::ExtensionOfContent("").empty());
 	};
+
+	TEST_CASE("the extension of video and audio comes from their first bytes")
+	{
+		using namespace std::string_view_literals;
+
+		CHECK(Images::ExtensionOfContent("\x00\x00\x00 " "ftypisom"sv) == ".mp4");
+		CHECK(Images::ExtensionOfContent("\x00\x00\x00 " "ftyp"sv) == ".mp4");
+		CHECK(Images::ExtensionOfContent("\x1A" "E\xDF\xA3") == ".webm");
+		CHECK(Images::ExtensionOfContent("0&\xB2u\x8E" "f") == ".wmv");
+		CHECK(Images::ExtensionOfContent("\x00\x00\x00\x1C" "ftypM4A "sv) == ".m4a");
+		CHECK(Images::ExtensionOfContent("\x00\x00\x00\x1C" "ftypM4B "sv) == ".m4a");
+		CHECK(Images::ExtensionOfContent("ID3\x04") == ".mp3");
+		CHECK(Images::ExtensionOfContent("\xFF\xFB\x90") == ".mp3");
+		CHECK(Images::ExtensionOfContent("\xFF\xF3\x90") == ".mp3");
+		CHECK(Images::ExtensionOfContent("\xFF\xF1P") == ".aac");
+		CHECK(Images::ExtensionOfContent("RIFF$\x00\x00\x00WAVEfmt "sv) == ".wav");
+		CHECK(Images::ExtensionOfContent("fLaC") == ".flac");
+		CHECK(Images::ExtensionOfContent("OggS") == ".ogg");
+	};
+
+	TEST_CASE("bytes near a media mark but not one have no extension")
+	{
+		using namespace std::string_view_literals;
+
+		CHECK(Images::ExtensionOfContent("RIFF$\x00\x00\x00" "AVI LIST"sv).empty());
+		CHECK(Images::ExtensionOfContent("RIFF").empty());
+		CHECK(Images::ExtensionOfContent("\xFF").empty());
+		CHECK(Images::ExtensionOfContent("\xFF\xFE" "e\x00"sv).empty());
+		CHECK(Images::ExtensionOfContent("ftyp").empty());
+	};
 };
