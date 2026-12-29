@@ -1017,6 +1017,19 @@ TEST_SUITE("Loom Process")
 		CHECK_FALSE(none.joinable());
 	};
 
+	TEST_CASE("the process list names each process's parent")
+	{
+		const Child child({ "--hang" });
+
+		REQUIRE(child.started);
+
+		const std::vector<Process::Listed> listed = Process::List();
+		const auto found = std::ranges::find(listed, (uint32_t)GetProcessId(child.launched.process), &Process::Listed::id);
+
+		REQUIRE(found != listed.end());
+		CHECK(found->parent == GetCurrentProcessId());
+	};
+
 	TEST_CASE("a start time is read from a process, and is 0 with none")
 	{
 		Child child({ "--hang" });

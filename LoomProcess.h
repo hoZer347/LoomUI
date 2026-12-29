@@ -107,11 +107,12 @@ namespace Loom
 		struct Listed
 		{
 			uint32_t id;
+			uint32_t parent;
 			int64_t created;
 			std::wstring image;
 		};
 
-		// Every process with its start time, from one system call. Empty if it cannot be read.
+		// Every process with its start time and the id of the process that made it, which may have ended and had its id reused, from one system call. Empty if it cannot be read.
 		static std::vector<Listed> List();
 
 		// Whether the process with this id and start time is doing anything. One

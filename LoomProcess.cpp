@@ -53,6 +53,12 @@ namespace Loom
 			return created;
 		};
 
+		// The parent's id is the reserved pointer after the entry's own id, which winternl.h does not name.
+		uint32_t ParentOf(const SYSTEM_PROCESS_INFORMATION& entry)
+		{
+			return (uint32_t)(ULONG_PTR)entry.Reserved2;
+		};
+
 		// Reads every process in one system call into the buffer. False if it cannot be read.
 		bool ReadListing(std::vector<BYTE>& buffer)
 		{
@@ -451,7 +457,7 @@ namespace Loom
 		{
 			const SYSTEM_PROCESS_INFORMATION& entry = *(const SYSTEM_PROCESS_INFORMATION*)at;
 
-			listed.push_back({ (uint32_t)(ULONG_PTR)entry.UniqueProcessId, CreateTimeOf(entry), ImageOf(entry) });
+			listed.push_back({ (uint32_t)(ULONG_PTR)entry.UniqueProcessId, ParentOf(entry), CreateTimeOf(entry), ImageOf(entry) });
 
 			if (entry.NextEntryOffset == 0)
 				break;
