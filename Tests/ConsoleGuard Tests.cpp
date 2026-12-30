@@ -3,14 +3,16 @@
 #include "ConsoleGuard.h"
 #include "LoomProcess.h"
 #include "Testing/Load.h"
+#include "Tests/Helpers/WmiLaunch.h"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -20,6 +22,7 @@
 #define NOMINMAX
 #include <Windows.h>
 #include <objbase.h>
+#include <TlHelp32.h>
 
 using Loom::Testing::load_slack;
 
@@ -261,6 +264,8 @@ namespace
 	constexpr auto poll_step = std::chrono::milliseconds(10);
 	constexpr DWORD no_demo = 0;
 	constexpr std::string_view hid_console = "hid window of class ConsoleWindowClass";
+	constexpr const char* stamp_pattern = R"(^\d\d:\d\d:\d\d\.\d{3} \S)";
+	constexpr size_t stamp_length = 13;
 	constexpr int terminal_handles = 4000;
 	constexpr auto measure_time = std::chrono::seconds(2);
 	constexpr double guard_cpu_limit = 0.05;
@@ -508,7 +513,7 @@ namespace
 		{
 			return [this](const std::string& line)
 			{
-				if (line.starts_with(hid_console))
+				if (line.size() > stamp_length && std::string_view(line).substr(stamp_length).starts_with(hid_console))
 					m_hid = true;
 			};
 		};
@@ -520,6 +525,34 @@ namespace
 
 	private:
 		std::atomic<bool> m_hid = false;
+	};
+
+	class GuardLines final
+	{
+	public:
+		GuardLines() = default;
+		GuardLines(const GuardLines&) = delete;
+		GuardLines& operator=(const GuardLines&) = delete;
+
+		std::function<void(const std::string& line)> Log()
+		{
+			return [this](const std::string& line)
+			{
+				const std::lock_guard lock(m_mutex);
+				m_lines.push_back(line);
+			};
+		};
+
+		std::vector<std::string> All() const
+		{
+			const std::lock_guard lock(m_mutex);
+
+			return m_lines;
+		};
+
+	private:
+		mutable std::mutex m_mutex;
+		std::vector<std::string> m_lines;
 	};
 };
 
@@ -550,6 +583,32 @@ TEST_CASE("A ConsoleGuard hides the console window a job process opens")
 
 	CHECK_FALSE(scene.Has(true, true));
 	CHECK(scene.Has(true, false));
+};
+
+TEST_CASE("Every line a ConsoleGuard logs starts with the time it was logged")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	ConsoleHides hides;
+	GuardLines lines;
+	const std::function<void(const std::string& line)> toHides = hides.Log();
+	const std::function<void(const std::string& line)> toLines = lines.Log();
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, { }, [&toHides, &toLines](const std::string& line)
+	{
+		toHides(line);
+		toLines(line);
+	});
+
+	REQUIRE(scene.Launch(stays_open, DETACHED_PROCESS, true));
+	REQUIRE(Eventually([&hides]() { return hides.Any(); }));
+
+	const std::regex stamped(stamp_pattern);
+	const std::vector<std::string> logged = lines.All();
+	REQUIRE_FALSE(logged.empty());
+
+	for (const std::string& line : logged)
+		CHECK_MESSAGE(std::regex_search(line, stamped), line);
 };
 
 TEST_CASE("A ConsoleGuard leaves the console window of a process outside the job visible")
@@ -893,10 +952,10 @@ namespace
 {
 	constexpr wchar_t escapes_quietly[] = L"cmd.exe /c ping -n 300 127.0.0.1 >nul";
 	constexpr wchar_t power_shell[] = LR"(WindowsPowerShell\v1.0\powershell.exe)";
-	constexpr char brokered_escape[] =
-		"$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]8 }; "
-		"$made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 300 127.0.0.1'; ProcessStartupInformation = $startup }; "
-		"[Console]::Out.WriteLine($made.ProcessId); [Console]::Out.Flush(); Start-Sleep -Seconds 60";
+	constexpr char brokered_escape_command[] = "ping.exe -n 300 127.0.0.1";
+	constexpr wchar_t lingering_console_program[] = L"ping.exe -n 300 127.0.0.1";
+	constexpr wchar_t console_host[] = L"conhost.exe";
+	constexpr char agent_lingers[] = "Start-Sleep -Seconds 60";
 	constexpr DWORD escapee_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE;
 	constexpr DWORD end_limit_ms = 10000 * load_slack;
 	constexpr DWORD ended_code = 1;
@@ -1061,6 +1120,57 @@ namespace
 
 		return std::filesystem::path(system) / power_shell;
 	};
+
+	bool Born(HANDLE process, FILETIME& born)
+	{
+		FILETIME ended{ };
+		FILETIME kernel{ };
+		FILETIME user{ };
+
+		return GetProcessTimes(process, &born, &ended, &kernel, &user);
+	};
+
+	bool BornSince(DWORD id, const FILETIME& since)
+	{
+		const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+
+		if (process == nullptr)
+			return false;
+
+		FILETIME born{ };
+		const bool bornSince = Born(process, born) && CompareFileTime(&born, &since) >= 0;
+		CloseHandle(process);
+
+		return bornSince;
+	};
+
+	// A console program that has a console, shown or not, has a console host child; a detached one has none.
+	bool HasConsoleHost(HANDLE process)
+	{
+		FILETIME born{ };
+
+		if (!Born(process, born))
+			return false;
+
+		const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+
+		if (snapshot == INVALID_HANDLE_VALUE)
+			return false;
+
+		const DWORD id = GetProcessId(process);
+		PROCESSENTRY32W entry{ };
+		entry.dwSize = sizeof(entry);
+		bool found = false;
+
+		for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
+			found = entry.th32ParentProcessID == id
+				&& _wcsicmp(entry.szExeFile, console_host) == 0
+				&& BornSince(entry.th32ProcessID, born);
+
+		CloseHandle(snapshot);
+
+		return found;
+	};
 };
 
 TEST_CASE("The default DACL an escapee inherits is a whole ACL of its own, the same as the token's")
@@ -1151,7 +1261,7 @@ TEST_CASE("A process an agent started through WMI is taken into its job and ends
 	Scene scene;
 	REQUIRE(scene.Ready());
 
-	const Agent agent(scene, PowerShell(), { "-NoProfile", "-NonInteractive", "-Command", brokered_escape });
+	const Agent agent(scene, PowerShell(), { "-NoProfile", "-NonInteractive", "-Command", Loom::Testing::WmiStartScript(brokered_escape_command) + agent_lingers });
 	REQUIRE_MESSAGE(agent.started, agent.error);
 
 	const std::string line = FirstLine(agent.launched.output);
@@ -1169,6 +1279,39 @@ TEST_CASE("A process an agent started through WMI is taken into its job and ends
 	}
 
 	CHECK(escapee.Ends());
+};
+
+TEST_CASE("A console program the WMI test helpers start has no console")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	std::wstring windowlessLine = lingering_console_program;
+	STARTUPINFOW startup{ };
+	startup.cb = sizeof(startup);
+	PROCESS_INFORMATION information{ };
+	REQUIRE(CreateProcessW(nullptr, windowlessLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &information));
+	CloseHandle(information.hThread);
+
+	const Escapee windowless(information.hProcess);
+	CHECK(Eventually([&windowless]() { return HasConsoleHost(windowless.process); }));
+
+	const Escapee direct(OpenProcess(escapee_access, FALSE, Loom::Testing::StartThroughWmi(lingering_console_program)));
+	REQUIRE(direct.process);
+
+	const Agent agent(scene, PowerShell(), { "-NoProfile", "-NonInteractive", "-Command", Loom::Testing::WmiStartScript(brokered_escape_command) + agent_lingers });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	const DWORD made = static_cast<DWORD>(std::strtoul(FirstLine(agent.launched.output).c_str(), nullptr, 10));
+	REQUIRE(made != 0);
+
+	const Escapee scripted(OpenProcess(escapee_access, FALSE, made));
+	REQUIRE(scripted.process);
+
+	std::this_thread::sleep_for(settle);
+
+	CHECK_FALSE(HasConsoleHost(direct.process));
+	CHECK_FALSE(HasConsoleHost(scripted.process));
 };
 
 TEST_CASE("A ConsoleGuard leaves alone the launch a member inherited its marker from outside the job")
