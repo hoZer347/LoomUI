@@ -3,6 +3,7 @@
 #include "Text.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cwchar>
 #include <future>
 #include <map>
@@ -27,6 +28,8 @@ namespace Loom
 		constexpr const wchar_t* pseudo_class = L"PseudoConsoleWindow";
 		constexpr const wchar_t* terminal_class = L"CASCADIA_HOSTING_WINDOW_CLASS";
 		constexpr size_t class_capacity = 64;
+		constexpr const char* stamp_format = "%02d:%02d:%02d.%03d ";
+		constexpr size_t stamp_capacity = 16;
 		constexpr UINT hide_flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
 
 		constexpr DWORD no_thread = 0;
@@ -886,8 +889,14 @@ namespace Loom
 		if (!m_log)
 			return;
 
+		SYSTEMTIME now;
+		GetLocalTime(&now);
+
+		char stamp[stamp_capacity];
+		snprintf(stamp, sizeof(stamp), stamp_format, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+
 		const std::lock_guard lock(m_logMutex);
-		m_log(line);
+		m_log(stamp + line);
 	};
 
 	std::string Process::ConsoleGuard::Describe(unsigned long id) const
