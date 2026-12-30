@@ -191,6 +191,7 @@ namespace
 		const Bstr createName(L"Create");
 		Variant commandLine;
 		Variant showWindow;
+		Variant createFlags;
 		Variant startupObject;
 		Variant returned;
 		Variant started;
@@ -209,11 +210,14 @@ namespace
 		commandLine.value.bstrVal = SysAllocString(command.c_str());
 		showWindow.value.vt = VT_I4;
 		showWindow.value.lVal = SW_HIDE;
+		createFlags.value.vt = VT_I4;
+		createFlags.value.lVal = DETACHED_PROCESS;
 		startupObject.value.vt = VT_UNKNOWN;
 		startupObject.value.punkVal = startup.Get();
 		startupObject.value.punkVal->AddRef();
 
 		if (!PutProperty(startup.Get(), L"ShowWindow", showWindow)
+			|| !PutProperty(startup.Get(), L"CreateFlags", createFlags)
 			|| !PutProperty(input.Get(), L"CommandLine", commandLine)
 			|| !PutProperty(input.Get(), L"ProcessStartupInformation", startupObject)
 			|| FAILED(services->ExecMethod(processClassName.value, createName.value, 0, nullptr, input.Get(), &output, nullptr))

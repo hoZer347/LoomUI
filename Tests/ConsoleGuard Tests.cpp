@@ -895,7 +895,7 @@ namespace
 	constexpr wchar_t power_shell[] = LR"(WindowsPowerShell\v1.0\powershell.exe)";
 	constexpr char brokered_escape[] =
 		"$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]8 }; "
-		"$made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c ping -n 300 127.0.0.1'; ProcessStartupInformation = $startup }; "
+		"$made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 300 127.0.0.1'; ProcessStartupInformation = $startup }; "
 		"[Console]::Out.WriteLine($made.ProcessId); [Console]::Out.Flush(); Start-Sleep -Seconds 60";
 	constexpr DWORD escapee_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE;
 	constexpr DWORD end_limit_ms = 10000 * load_slack;
