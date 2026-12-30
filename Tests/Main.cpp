@@ -4,8 +4,10 @@
 #include "Testing/Cleanup.h"
 #include "Testing/ChildModes.h"
 #include "Testing/RunTemp.h"
+#include "Testing/TaskJob.h"
 
 #include <filesystem>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -46,6 +48,9 @@ int main(int count, char** arguments)
 
 	if (const std::optional<int> done = Loom::Testing::RunChildMode(count, arguments))
 		return *done;
+
+	if (!Loom::Testing::AwaitTaskJob(Loom::Testing::InTask()))
+		std::cerr << "This run is not in the task's job, so job tests may fail with Access is denied." << std::endl;
 
 	const std::filesystem::path scratch = std::filesystem::temp_directory_path() / (scratch_name + std::to_string(GetCurrentProcessId()));
 

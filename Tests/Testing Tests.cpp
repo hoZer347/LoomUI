@@ -3,6 +3,7 @@
 #include "Descendants.h"
 #include "Headless.h"
 #include "RunTemp.h"
+#include "TaskJob.h"
 #include "TempFolder.h"
 #include "Timing.h"
 
@@ -41,6 +42,9 @@ namespace
 	constexpr size_t input_capacity = 64;
 	constexpr int timed_rounds = 20;
 	constexpr auto stall = std::chrono::milliseconds(20);
+	constexpr auto long_wait = std::chrono::minutes(1);
+	constexpr int looks_before_adoption = 3;
+	constexpr const char* task_variable = "CORRIN_DEMO_FOLDER";
 
 	// Two buttons in a full-display window, counting their presses; twins share the first one's label.
 	struct Buttons final
@@ -473,6 +477,53 @@ TEST_SUITE("Loom Testing")
 		const std::vector<double> cheapest = CheapestMs({ []() { std::this_thread::sleep_for(stall); } }, timed_rounds);
 
 		CHECK(cheapest[0] >= std::chrono::duration<double, std::milli>(stall).count());
+	};
+
+	#pragma endregion
+
+	#pragma region TaskJob
+
+	TEST_CASE("a run in a task waits until it is in the task's job")
+	{
+		int looks = 0;
+
+		CHECK(AwaitTaskJob(true, [&looks]() { return ++looks > looks_before_adoption; }, long_wait));
+		CHECK(looks == looks_before_adoption + 1);
+	};
+
+	TEST_CASE("a run already in the task's job looks once")
+	{
+		int looks = 0;
+
+		CHECK(AwaitTaskJob(true, [&looks]() { return ++looks > 0; }, long_wait));
+		CHECK(looks == 1);
+	};
+
+	TEST_CASE("a run outside every task never looks for a job")
+	{
+		int looks = 0;
+
+		CHECK(AwaitTaskJob(false, [&looks]() { return ++looks < 0; }, long_wait));
+		CHECK(looks == 0);
+	};
+
+	TEST_CASE("a run no job takes in gives up once the limit has passed")
+	{
+		const auto start = std::chrono::steady_clock::now();
+
+		CHECK_FALSE(AwaitTaskJob(true, []() { return false; }, stall));
+		CHECK(std::chrono::steady_clock::now() - start >= stall);
+	};
+
+	TEST_CASE("a run is in a task only when the app named its demo folder")
+	{
+		const std::string before = Variable(task_variable);
+
+		_putenv_s(task_variable, "");
+		CHECK_FALSE(InTask());
+		_putenv_s(task_variable, typed);
+		CHECK(InTask());
+		_putenv_s(task_variable, before.c_str());
 	};
 
 	#pragma endregion
