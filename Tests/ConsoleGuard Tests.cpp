@@ -260,6 +260,7 @@ namespace
 	constexpr auto hold_time = std::chrono::milliseconds(3500);
 	constexpr auto poll_step = std::chrono::milliseconds(10);
 	constexpr DWORD no_demo = 0;
+	constexpr std::string_view hid_console = "hid window of class ConsoleWindowClass";
 	constexpr int terminal_handles = 4000;
 	constexpr auto measure_time = std::chrono::seconds(2);
 	constexpr double guard_cpu_limit = 0.05;
@@ -494,6 +495,32 @@ namespace
 
 		return false;
 	};
+
+	// A console window exists for a moment before it is first shown, so one that is not visible may not have been hidden yet.
+	class ConsoleHides final
+	{
+	public:
+		ConsoleHides() = default;
+		ConsoleHides(const ConsoleHides&) = delete;
+		ConsoleHides& operator=(const ConsoleHides&) = delete;
+
+		std::function<void(const std::string& line)> Log()
+		{
+			return [this](const std::string& line)
+			{
+				if (line.starts_with(hid_console))
+					m_hid = true;
+			};
+		};
+
+		bool Any() const
+		{
+			return m_hid;
+		};
+
+	private:
+		std::atomic<bool> m_hid = false;
+	};
 };
 
 #pragma endregion
@@ -512,10 +539,11 @@ TEST_CASE("A ConsoleGuard hides the console window a job process opens")
 	Scene scene;
 	REQUIRE(scene.Ready());
 
-	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop);
+	ConsoleHides hides;
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, { }, hides.Log());
 
 	REQUIRE(scene.Launch(stays_open, DETACHED_PROCESS, true));
-	REQUIRE(Eventually([&scene]() { return scene.Has(true, false); }));
+	REQUIRE(Eventually([&hides]() { return hides.Any(); }));
 	CHECK(Eventually([&scene]() { return !scene.Has(true, true); }));
 
 	std::this_thread::sleep_for(settle);
@@ -825,11 +853,12 @@ TEST_CASE("A ConsoleGuard shows a job console window once it belongs to the demo
 	REQUIRE(scene.Ready());
 
 	Demo demo;
-	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, demo.Shown());
+	ConsoleHides hides;
+	const Loom::Process::ConsoleGuard guard(scene.job, scene.desktop, demo.Shown(), hides.Log());
 
 	const DWORD root = scene.Launch(stays_open, DETACHED_PROCESS, true);
 	REQUIRE(root);
-	REQUIRE(Eventually([&scene]() { return scene.Has(true, false); }));
+	REQUIRE(Eventually([&hides]() { return hides.Any(); }));
 	REQUIRE(Eventually([&scene]() { return !scene.Has(true, true); }));
 
 	demo.process = root;
@@ -1067,10 +1096,11 @@ TEST_CASE("A ConsoleGuard hides the console window of a process an agent started
 	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
 	REQUIRE_MESSAGE(agent.started, agent.error);
 
-	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, { }, agent.launched.marker);
+	ConsoleHides hides;
+	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, hides.Log(), agent.launched.marker);
 	const Escapee escapee(EscapeFrom(scene, agent.launched.process, stays_open, DETACHED_PROCESS));
 	REQUIRE(escapee.process);
-	REQUIRE(Eventually([&scene]() { return !scene.Windows(console_class).empty(); }));
+	REQUIRE(Eventually([&hides]() { return hides.Any(); }));
 	CHECK(Eventually([&scene]() { return !ConsoleVisible(scene); }));
 
 	std::this_thread::sleep_for(settle);
