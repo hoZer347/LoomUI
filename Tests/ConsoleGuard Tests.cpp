@@ -1016,9 +1016,9 @@ namespace
 	{
 		std::string line;
 		char each = 0;
-		DWORD read = 0;
+		size_t read = 0;
 
-		while (line.size() < line_capacity && ReadFile(output, &each, 1, &read, nullptr) && read == 1 && each != '\n')
+		while (line.size() < line_capacity && Loom::Process::ReadPipe(output, &each, 1, read) && read == 1 && each != '\n')
 			if (each != '\r')
 				line += each;
 

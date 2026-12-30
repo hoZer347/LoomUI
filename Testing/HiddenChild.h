@@ -73,9 +73,9 @@ namespace
 		GetExitCodeProcess(launched.process, &finished.exit);
 
 		char buffer[output_chunk];
-		DWORD read = 0;
+		size_t read = 0;
 
-		while (ReadFile(launched.output, buffer, sizeof(buffer), &read, nullptr) && read > 0)
+		while (Loom::Process::ReadPipe(launched.output, buffer, sizeof(buffer), read))
 			finished.output.append(buffer, read);
 
 		for (void* const handle : { launched.process, launched.job, launched.input, launched.output })

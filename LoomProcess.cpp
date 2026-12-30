@@ -24,7 +24,9 @@ namespace Loom
 	namespace
 	{
 		constexpr DWORD exit_wait_ms = 500;
-		constexpr DWORD cancel_step_ms = 10;
+		constexpr DWORD pipe_buffer_size = 64 * 1024;
+		constexpr DWORD pipe_instances = 1;
+		constexpr const wchar_t* pipe_prefix = L"\\\\.\\pipe\\LoomProcess.";
 		constexpr size_t frozen_threads = 1;
 		constexpr size_t listing_size = 512 * 1024;
 		constexpr ULONG system_process_information = 5;
@@ -36,6 +38,60 @@ namespace Loom
 		constexpr DWORD adopt_rights = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
 
 		constexpr size_t create_time_offset = 24;
+
+		std::atomic<uint32_t> g_pipeCounter = 0;
+
+		class PipeEvent final
+		{
+		public:
+			PipeEvent() : m_event(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+			{
+			};
+
+			~PipeEvent()
+			{
+				if (m_event != nullptr)
+					CloseHandle(m_event);
+			};
+
+			PipeEvent(const PipeEvent&) = delete;
+			PipeEvent& operator=(const PipeEvent&) = delete;
+
+			HANDLE Get() const
+			{
+				return m_event;
+			};
+
+		private:
+			HANDLE m_event;
+		};
+
+		bool IsSet(void* event)
+		{
+			return event != nullptr && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+		};
+
+		// Only the thread that issued the I/O cancels it: CancelSynchronousIo from another one can block for good.
+		bool FinishPipeIo(
+			HANDLE pipe,
+			OVERLAPPED& overlapped,
+			void* stop,
+			DWORD& moved)
+		{
+			const std::array<HANDLE, 2> waits{ overlapped.hEvent, (HANDLE)stop };
+			const DWORD count = stop != nullptr ? (DWORD)waits.size() : 1;
+
+			if (WaitForMultipleObjects(count, waits.data(), FALSE, INFINITE) == WAIT_OBJECT_0)
+				return GetOverlappedResult(pipe, &overlapped, &moved, FALSE) != FALSE;
+
+			CancelIoEx(pipe, &overlapped);
+			const bool finished = GetOverlappedResult(pipe, &overlapped, &moved, TRUE) != FALSE;
+
+			if (!finished)
+				SetLastError(ERROR_OPERATION_ABORTED);
+
+			return finished;
+		};
 
 		using QuerySystem = LONG (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 
@@ -432,15 +488,123 @@ namespace Loom
 		line += L'"';
 	};
 
-	void Process::EndThread(std::thread& thread)
+	bool Process::CreateOwnPipe(
+		void*& own,
+		void*& child,
+		bool reads)
 	{
-		if (!thread.joinable())
-			return;
+		own = nullptr;
+		child = nullptr;
 
-		while (WaitForSingleObject(thread.native_handle(), cancel_step_ms) == WAIT_TIMEOUT)
-			CancelSynchronousIo(thread.native_handle());
+		LARGE_INTEGER ticks{ };
+		QueryPerformanceCounter(&ticks);
 
-		thread.join();
+		const std::wstring name = std::wstring(pipe_prefix)
+			+ std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++g_pipeCounter) + L"." + std::to_wstring(ticks.QuadPart);
+
+		const HANDLE ours = CreateNamedPipeW(
+			name.c_str(),
+			(reads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+			PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+			pipe_instances, pipe_buffer_size, pipe_buffer_size, 0, nullptr);
+
+		if (ours == INVALID_HANDLE_VALUE)
+			return false;
+
+		SECURITY_ATTRIBUTES inherit{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+
+		const HANDLE theirs = CreateFileW(
+			name.c_str(), reads ? GENERIC_WRITE : GENERIC_READ, 0, &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+		if (theirs == INVALID_HANDLE_VALUE)
+		{
+			const DWORD error = GetLastError();
+			CloseHandle(ours);
+			SetLastError(error);
+
+			return false;
+		};
+
+		own = ours;
+		child = theirs;
+
+		return true;
+	};
+
+	bool Process::ReadPipe(
+		void* pipe,
+		char* data,
+		size_t size,
+		size_t& read,
+		void* stop)
+	{
+		read = 0;
+
+		if (IsSet(stop))
+		{
+			SetLastError(ERROR_OPERATION_ABORTED);
+			return false;
+		};
+
+		const PipeEvent event;
+
+		if (event.Get() == nullptr)
+			return false;
+
+		OVERLAPPED overlapped{ };
+		overlapped.hEvent = event.Get();
+
+		DWORD moved = 0;
+		const DWORD wanted = (DWORD)std::min<size_t>(size, MAXDWORD);
+
+		if (!ReadFile(pipe, data, wanted, nullptr, &overlapped) && GetLastError() != ERROR_IO_PENDING)
+			return false;
+
+		if (!FinishPipeIo(pipe, overlapped, stop, moved) || moved == 0)
+			return false;
+
+		read = moved;
+
+		return true;
+	};
+
+	bool Process::WritePipe(
+		void* pipe,
+		std::string_view line,
+		void* stop)
+	{
+		const PipeEvent event;
+
+		if (event.Get() == nullptr)
+			return false;
+
+		size_t sent = 0;
+
+		while (sent < line.size())
+		{
+			OVERLAPPED overlapped{ };
+			overlapped.hEvent = event.Get();
+			ResetEvent(event.Get());
+
+			DWORD moved = 0;
+			const DWORD wanted = (DWORD)std::min<size_t>(line.size() - sent, MAXDWORD);
+
+			if (!WriteFile(pipe, line.data() + sent, wanted, nullptr, &overlapped) && GetLastError() != ERROR_IO_PENDING)
+				return false;
+
+			if (!FinishPipeIo(pipe, overlapped, stop, moved))
+				return false;
+
+			sent += moved;
+
+			if (moved < wanted && IsSet(stop))
+			{
+				SetLastError(ERROR_OPERATION_ABORTED);
+				return false;
+			};
+		};
+
+		return true;
 	};
 
 	std::vector<Process::Listed> Process::List()
@@ -879,31 +1043,26 @@ namespace Loom
 		const std::wstring& desktop,
 		void* extraJob)
 	{
-		SECURITY_ATTRIBUTES inherit{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
-
-		HANDLE childInput = nullptr;
-		HANDLE childOutput = nullptr;
-		HANDLE input = nullptr;
-		HANDLE output = nullptr;
+		void* childInput = nullptr;
+		void* childOutput = nullptr;
+		void* input = nullptr;
+		void* output = nullptr;
 
 		const auto closePipes = [&childInput, &childOutput, &input, &output]()
 		{
-			for (const HANDLE handle : { childInput, childOutput, input, output })
+			for (void* const handle : { childInput, childOutput, input, output })
 				if (handle != nullptr)
 					CloseHandle(handle);
 		};
 
-		if (!CreatePipe(&childInput, &input, &inherit, 0) || !CreatePipe(&output, &childOutput, &inherit, 0))
+		if (!CreateOwnPipe(input, childInput, false) || !CreateOwnPipe(output, childOutput, true))
 		{
 			error = SystemError(GetLastError());
 			closePipes();
 			return false;
 		};
 
-		SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0);
-		SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0);
-
-		std::array<HANDLE, 2> inherited = { childInput, childOutput };
+		std::array<HANDLE, 2> inherited = { (HANDLE)childInput, (HANDLE)childOutput };
 
 		HANDLE job = CreateJobObjectW(nullptr, nullptr);
 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{ };
@@ -929,9 +1088,9 @@ namespace Loom
 		STARTUPINFOEXW startup{ };
 		startup.StartupInfo.cb = sizeof(startup);
 		startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-		startup.StartupInfo.hStdInput = childInput;
-		startup.StartupInfo.hStdOutput = childOutput;
-		startup.StartupInfo.hStdError = childOutput;
+		startup.StartupInfo.hStdInput = (HANDLE)childInput;
+		startup.StartupInfo.hStdOutput = (HANDLE)childOutput;
+		startup.StartupInfo.hStdError = (HANDLE)childOutput;
 		startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attributes.data();
 
 		std::wstring desktopName = desktop;

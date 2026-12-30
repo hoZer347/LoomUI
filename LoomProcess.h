@@ -6,7 +6,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,6 +41,7 @@ namespace Loom
 		static constexpr uint32_t detached_kind = 1;
 
 		// A running child, its job and the ends of its pipes. The child dies with the job.
+		// input and output are overlapped, for ReadPipe and WritePipe only.
 		struct Launched
 		{
 			void* process = nullptr;
@@ -51,8 +51,29 @@ namespace Loom
 			Marker marker{ };
 		};
 
-		// Writes every byte of the line to the file, or returns false.
+		// Writes every byte of the line to a plain file (not a pipe from CreateOwnPipe), or returns false.
 		static bool WriteAll(void* file, std::string_view line);
+
+		// A one-way pipe. own is this side, overlapped and not inherited, reading when reads is true, else writing.
+		// child is the other end, synchronous and inheritable. On failure both are null and GetLastError says why.
+		static bool CreateOwnPipe(
+			void*& own,
+			void*& child,
+			bool reads);
+
+		// Reads what is there from an overlapped pipe. False at its end, on an error, or once the stop event is set (the last error is then ERROR_OPERATION_ABORTED).
+		static bool ReadPipe(
+			void* pipe,
+			char* data,
+			size_t size,
+			size_t& read,
+			void* stop = nullptr);
+
+		// Writes the whole line to an overlapped pipe. False on an error, or once the stop event is set while the write waits (ERROR_OPERATION_ABORTED); one that completes at once still goes.
+		static bool WritePipe(
+			void* pipe,
+			std::string_view line,
+			void* stop = nullptr);
 
 		// Starts the executable hidden in a job that kills it on close, with its input and output
 		// (and error) on pipes. A desktop name puts it on that desktop. An extra job also holds the child
@@ -98,9 +119,6 @@ namespace Loom
 		static void AppendQuoted(std::wstring& line, const std::wstring& argument);
 
 		static std::string SystemError(unsigned long code);
-
-		// Ends a thread still in ReadFile or WriteFile, which comes back once cancelled, and joins it.
-		static void EndThread(std::thread& thread);
 
 		// When the process started, in file time ticks, or 0 if that cannot be read.
 		static int64_t StartTime(void* process);

@@ -255,18 +255,58 @@ namespace
 		return DWORD(std::strtoul(line.c_str(), nullptr, 10));
 	};
 
+	struct Event final
+	{
+		~Event()
+		{
+			CloseHandle(handle);
+		};
+
+		void* const handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	};
+
+	struct OwnPipe final
+	{
+		explicit OwnPipe(bool reads)
+			: made(Process::CreateOwnPipe(own, child, reads))
+		{
+		};
+
+		~OwnPipe()
+		{
+			for (void* const handle : { own, child })
+				if (handle != nullptr)
+					CloseHandle(handle);
+		};
+
+		OwnPipe(const OwnPipe&) = delete;
+		OwnPipe& operator=(const OwnPipe&) = delete;
+
+		void* own = nullptr;
+		void* child = nullptr;
+		bool made = false;
+	};
+
+	bool Inheritable(void* handle)
+	{
+		DWORD flags = 0;
+
+		return GetHandleInformation(handle, &flags) && (flags & HANDLE_FLAG_INHERIT) != 0;
+	};
+
 	std::optional<std::string> Read(void* output, bool firstLine = false)
 	{
+		const Event stop;
 		std::string text;
 		std::atomic<bool> done = false;
 
-		std::thread reader([output, firstLine, &text, &done]()
+		std::thread reader([output, firstLine, &text, &done, &stop]()
 		{
 			std::array<char, read_size> buffer{ };
-			const DWORD size = firstLine ? 1 : read_size;
-			DWORD read = 0;
+			const size_t size = firstLine ? 1 : read_size;
+			size_t read = 0;
 
-			while (ReadFile(output, buffer.data(), size, &read, nullptr) && read > 0)
+			while (Process::ReadPipe(output, buffer.data(), size, read, stop.handle))
 			{
 				text.append(buffer.data(), read);
 
@@ -278,14 +318,16 @@ namespace
 		});
 
 		Eventually([&done]() { return done.load(); });
-		Process::EndThread(reader);
+		const bool ended = done;
+		SetEvent(stop.handle);
+		reader.join();
 
 		text = WithoutReturns(text);
 
 		if (firstLine && !text.ends_with('\n'))
 			return std::nullopt;
 
-		if (!done)
+		if (!ended)
 			return std::nullopt;
 
 		if (firstLine)
@@ -701,8 +743,8 @@ TEST_SUITE("Loom Process")
 		Child child({ "--echo" });
 
 		REQUIRE(child.started);
-		CHECK(Process::WriteAll(child.launched.input, ""));
-		CHECK(Process::WriteAll(child.launched.input, "first\nsecond\n"));
+		CHECK(Process::WritePipe(child.launched.input, ""));
+		CHECK(Process::WritePipe(child.launched.input, "first\nsecond\n"));
 
 		child.Close(child.launched.input);
 
@@ -720,7 +762,7 @@ TEST_SUITE("Loom Process")
 
 		std::thread writer([&child, &payload, &written]()
 		{
-			written = Process::WriteAll(child.launched.input, payload);
+			written = Process::WritePipe(child.launched.input, payload);
 			child.Close(child.launched.input);
 		});
 
@@ -741,7 +783,7 @@ TEST_SUITE("Loom Process")
 		REQUIRE(Read(child.launched.output).has_value());
 		REQUIRE(child.Ends());
 
-		CHECK_FALSE(Process::WriteAll(child.launched.input, "late\n"));
+		CHECK_FALSE(Process::WritePipe(child.launched.input, "late\n"));
 	};
 
 	TEST_CASE("a launched child's error output arrives on its output")
@@ -986,36 +1028,141 @@ TEST_SUITE("Loom Process")
 		};
 	};
 
-	TEST_CASE("a thread blocked reading a child's output ends at once, and ending no thread does nothing")
+	TEST_CASE("a read of a silent child's output ends once its stop event is set")
 	{
 		Child child({ "--hang" });
+		const Event stop;
 
 		REQUIRE(child.started);
 
 		std::atomic<bool> reading = false;
+		std::atomic<bool> got = true;
+		std::atomic<DWORD> error = ERROR_SUCCESS;
 
-		std::thread reader([&child, &reading]()
+		std::thread reader([&child, &stop, &reading, &got, &error]()
 		{
 			char letter = 0;
-			DWORD read = 0;
+			size_t read = 0;
 
 			reading = true;
-			ReadFile(child.launched.output, &letter, 1, &read, nullptr);
+			got = Process::ReadPipe(child.launched.output, &letter, 1, read, stop.handle);
+			error = GetLastError();
 		});
 
 		REQUIRE(Eventually([&reading]() { return reading.load(); }));
 		std::this_thread::sleep_for(settle);
 
 		const auto start = std::chrono::steady_clock::now();
-		Process::EndThread(reader);
+		SetEvent(stop.handle);
+		reader.join();
 
-		CHECK_FALSE(reader.joinable());
 		CHECK(std::chrono::steady_clock::now() - start < wait_limit);
+		CHECK_FALSE(got);
+		CHECK(error == ERROR_OPERATION_ABORTED);
+	};
 
-		std::thread none;
-		Process::EndThread(none);
+	TEST_CASE("a write to a pipe nobody reads ends once its stop event is set")
+	{
+		const OwnPipe pipe(false);
+		const Event stop;
 
-		CHECK_FALSE(none.joinable());
+		REQUIRE(pipe.made);
+
+		const std::string payload(big_payload, 'x');
+		std::atomic<bool> writing = false;
+		std::atomic<bool> written = true;
+		std::atomic<DWORD> error = ERROR_SUCCESS;
+
+		std::thread writer([&pipe, &stop, &payload, &writing, &written, &error]()
+		{
+			writing = true;
+			written = Process::WritePipe(pipe.own, payload, stop.handle);
+			error = GetLastError();
+		});
+
+		REQUIRE(Eventually([&writing]() { return writing.load(); }));
+		std::this_thread::sleep_for(settle);
+
+		const auto start = std::chrono::steady_clock::now();
+		SetEvent(stop.handle);
+		writer.join();
+
+		CHECK(std::chrono::steady_clock::now() - start < wait_limit);
+		CHECK_FALSE(written);
+		CHECK(error == ERROR_OPERATION_ABORTED);
+	};
+
+	TEST_CASE("once stopped a pipe is not read, and only a write that would wait is given up")
+	{
+		const OwnPipe output(true);
+		const OwnPipe input(false);
+		const Event stop;
+
+		REQUIRE(output.made);
+		REQUIRE(input.made);
+		REQUIRE(Process::WriteAll(output.child, "kept"));
+		SetEvent(stop.handle);
+
+		std::array<char, read_size> buffer{ };
+		size_t read = 0;
+
+		CHECK_FALSE(Process::ReadPipe(output.own, buffer.data(), buffer.size(), read, stop.handle));
+		CHECK(GetLastError() == ERROR_OPERATION_ABORTED);
+		REQUIRE(Process::ReadPipe(output.own, buffer.data(), buffer.size(), read));
+		CHECK(std::string_view(buffer.data(), read) == "kept");
+
+		CHECK(Process::WritePipe(input.own, "last words", stop.handle));
+		CHECK_FALSE(Process::WritePipe(input.own, std::string(big_payload, 'x'), stop.handle));
+	};
+
+	TEST_CASE("a pipe's own end stays out of children, its child end goes to them, and closing either ends the other")
+	{
+		OwnPipe output(true);
+
+		REQUIRE(output.made);
+		CHECK_FALSE(Inheritable(output.own));
+		CHECK(Inheritable(output.child));
+
+		REQUIRE(Process::WriteAll(output.child, "last words"));
+		CloseHandle(output.child);
+		output.child = nullptr;
+
+		CHECK(Read(output.own) == "last words");
+
+		OwnPipe input(false);
+
+		REQUIRE(input.made);
+		CHECK_FALSE(Inheritable(input.own));
+		CHECK(Inheritable(input.child));
+
+		CloseHandle(input.child);
+		input.child = nullptr;
+
+		CHECK_FALSE(Process::WritePipe(input.own, "late"));
+	};
+
+	TEST_CASE("reads stopped the moment they start all end")
+	{
+		constexpr int rounds = 2000;
+
+		for (int round = 0; round < rounds; round++)
+		{
+			const OwnPipe pipe(true);
+			const Event stop;
+
+			REQUIRE(pipe.made);
+
+			std::thread reader([&pipe, &stop]()
+			{
+				char letter = 0;
+				size_t read = 0;
+
+				Process::ReadPipe(pipe.own, &letter, 1, read, stop.handle);
+			});
+
+			SetEvent(stop.handle);
+			reader.join();
+		};
 	};
 
 	TEST_CASE("the process list names each process's parent")
@@ -1268,7 +1415,7 @@ TEST_SUITE("Loom Process")
 		Child child({ "--process-child", "conhost", std::string(to_output) }, desktop.name);
 
 		REQUIRE(child.started);
-		REQUIRE(Process::WriteAll(child.launched.input, "\n"));
+		REQUIRE(Process::WritePipe(child.launched.input, "\n"));
 		REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);
 
 		CHECK(Eventually([&desktop]() { return desktop.Consoles(true) == 1; }));
@@ -1290,7 +1437,7 @@ TEST_SUITE("Loom Process")
 
 		for (size_t opened = 1; opened <= guarded_consoles; opened++)
 		{
-			REQUIRE(Process::WriteAll(child.launched.input, "\n"));
+			REQUIRE(Process::WritePipe(child.launched.input, "\n"));
 			REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);
 			REQUIRE(Eventually([&desktop, opened]() { return desktop.Consoles(false) == opened; }));
 			REQUIRE(Eventually([&shows, opened]() { return shows.Count() >= opened; }));
@@ -1313,7 +1460,7 @@ TEST_SUITE("Loom Process")
 
 		const Process::ConsoleGuard guard(guarded.launched.job, desktop.handle, { }, { }, guarded.launched.marker);
 
-		REQUIRE(Process::WriteAll(other.launched.input, "\n"));
+		REQUIRE(Process::WritePipe(other.launched.input, "\n"));
 		REQUIRE(IdIn(ReadLine(other.launched.output)) != 0);
 		REQUIRE(Eventually([&desktop]() { return desktop.Consoles(true) == 1; }));
 
@@ -1334,13 +1481,13 @@ TEST_SUITE("Loom Process")
 		{
 			const Process::ConsoleGuard guard(child.launched.job, desktop.handle, { }, { }, child.launched.marker);
 
-			REQUIRE(Process::WriteAll(child.launched.input, "\n"));
+			REQUIRE(Process::WritePipe(child.launched.input, "\n"));
 			REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);
 			REQUIRE(Eventually([&desktop]() { return desktop.Consoles(false) == 1; }));
 			REQUIRE(Eventually([&desktop]() { return desktop.Consoles(true) == 0; }));
 		};
 
-		REQUIRE(Process::WriteAll(child.launched.input, "\n"));
+		REQUIRE(Process::WritePipe(child.launched.input, "\n"));
 		REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);
 
 		CHECK(Eventually([&desktop]() { return desktop.Consoles(true) == 1; }));
