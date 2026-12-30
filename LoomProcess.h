@@ -167,6 +167,9 @@ namespace Loom
 		static std::optional<Marker> MarkerOfProcess(void* process);
 
 
+		// A marker of the kind for a new launch from this process.
+		static Marker NewMarker(uint32_t kind);
+
 		// Puts the marker in the process's token default DACL in place of any other. False if it cannot.
 		static bool SetMarker(void* process, const Marker& marker);
 

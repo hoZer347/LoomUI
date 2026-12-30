@@ -759,6 +759,13 @@ namespace Loom
 		};
 	};
 
+	Process::Marker Process::NewMarker(uint32_t kind)
+	{
+		static const int64_t launcherStart = StartTime(GetCurrentProcess());
+
+		return { GetCurrentProcessId(), launcherStart, ++g_sequence, kind };
+	};
+
 	bool Process::SetMarker(void* process, const Marker& marker)
 	{
 		HANDLE token = nullptr;
@@ -1137,9 +1144,7 @@ namespace Loom
 			return false;
 		};
 
-		static const int64_t launcherStart = StartTime(GetCurrentProcess());
-
-		const Marker marker{ GetCurrentProcessId(), launcherStart, ++g_sequence, contained_kind };
+		const Marker marker = NewMarker(contained_kind);
 
 		if (!SetMarker(process.hProcess, marker))
 		{
