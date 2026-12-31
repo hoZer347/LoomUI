@@ -1478,12 +1478,16 @@ TEST_SUITE("Loom Process")
 
 		REQUIRE(child.started);
 
+		const ConsoleShows shows(desktop.handle);
+		REQUIRE(shows.thread != 0);
+
 		{
 			const Process::ConsoleGuard guard(child.launched.job, desktop.handle, { }, { }, child.launched.marker);
 
 			REQUIRE(Process::WritePipe(child.launched.input, "\n"));
 			REQUIRE(IdIn(ReadLine(child.launched.output)) != 0);
 			REQUIRE(Eventually([&desktop]() { return desktop.Consoles(false) == 1; }));
+			REQUIRE(Eventually([&shows]() { return shows.Count() >= 1; }));
 			REQUIRE(Eventually([&desktop]() { return desktop.Consoles(true) == 0; }));
 		};
 
