@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -41,6 +42,7 @@ namespace
 	constexpr const char* crash_session = "left by a crash";
 	constexpr const wchar_t* raced_player_name = L"Raced Player.exe";
 	constexpr int race_rounds = 5;
+	constexpr int64_t other_start = 1;
 	constexpr DWORD long_play_ms = 60000;
 	constexpr DWORD short_play_ms = 4000;
 	constexpr DWORD probe_play_ms = 300;
@@ -51,9 +53,53 @@ namespace
 	constexpr auto hold_time = std::chrono::milliseconds(2500);
 	constexpr auto poll_step = std::chrono::milliseconds(50);
 
-	std::filesystem::path PlayerPath()
+	std::filesystem::path BuiltPlayer()
 	{
 		return test_executable.parent_path() / player_name;
+	};
+
+	// Played from the temp folder: a running Corrin Code mutes what WMI starts from a worktree.
+	const std::filesystem::path& PlayerPath()
+	{
+		static const Loom::Testing::TempFolder staged{ "Loom UI AudioGuard Player " };
+		static const std::filesystem::path path = []()
+		{
+			const std::filesystem::path copy = staged.folder / player_name;
+
+			std::filesystem::copy_file(BuiltPlayer(), copy);
+
+			return copy;
+		}();
+
+		return path;
+	};
+
+	std::function<bool(unsigned long)> InJob(HANDLE job)
+	{
+		return [job](unsigned long process)
+		{
+			const HANDLE opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
+			BOOL inside = FALSE;
+
+			if (opened == nullptr)
+				return false;
+
+			const bool read = IsProcessInJob(opened, job, &inside) != FALSE;
+
+			CloseHandle(opened);
+
+			return read && inside != FALSE;
+		};
+	};
+
+	std::function<bool(unsigned long)> Only(DWORD pid)
+	{
+		return [pid](unsigned long process) { return process == pid; };
+	};
+
+	bool Nothing(unsigned long)
+	{
+		return false;
 	};
 
 	bool WaitFor(const std::function<bool()>& condition)
@@ -109,8 +155,10 @@ namespace
 		HRESULT m_result;
 	};
 
-	// Mutes the process's sessions on the default render device, as a crashed guard leaves them.
-	bool MuteByHand(DWORD pid)
+	// Mutes the process's sessions on the default render device, as a crashed guard leaves them, or unmutes them.
+	bool MuteByHand(
+		DWORD pid,
+		bool mute = true)
 	{
 		const ComScope com;
 		ComPtr<IMMDeviceEnumerator> enumerator;
@@ -139,7 +187,7 @@ namespace
 				&& SUCCEEDED(detail->GetProcessId(&owner))
 				&& owner == pid
 				&& SUCCEEDED(control.As(&volume)))
-				muted = SUCCEEDED(volume->SetMute(TRUE, nullptr)) || muted;
+				muted = SUCCEEDED(volume->SetMute(mute, nullptr)) || muted;
 		}
 
 		return muted;
@@ -189,6 +237,10 @@ namespace
 		{
 			if (process != nullptr)
 			{
+				// A mute left on it would pass to the next player of the same exe.
+				if (IsMuted())
+					MuteByHand(pid, false);
+
 				TerminateProcess(process, 1);
 				WaitForSingleObject(process, INFINITE);
 				CloseHandle(process);
@@ -273,13 +325,27 @@ namespace
 			return folder.folder / ledger_relative;
 		};
 
-		void WriteLedger(const std::filesystem::path& exe, DWORD pid) const
+		size_t LedgerEntries() const
+		{
+			std::ifstream stream(Ledger(), std::ios::binary);
+			const nlohmann::json ledger = nlohmann::json::parse(stream, nullptr, false);
+
+			return ledger.is_array() ? ledger.size() : 0;
+		};
+
+		void WriteLedger(
+			const std::filesystem::path& exe,
+			DWORD pid,
+			std::optional<int64_t> start = std::nullopt) const
 		{
 			std::filesystem::create_directories(Ledger().parent_path());
 			nlohmann::json entry = nlohmann::json::object();
 			entry["exe"] = Loom::Text::Narrow(exe.wstring());
 			entry["pid"] = pid;
 			entry["session"] = crash_session;
+
+			if (start.has_value())
+				entry["start"] = *start;
 
 			nlohmann::json ledger = nlohmann::json::array();
 			ledger.push_back(entry);
@@ -298,7 +364,7 @@ namespace
 	// Silent Player needs a render device; a machine with none cannot run these tests.
 	bool AudioAvailable()
 	{
-		REQUIRE(std::filesystem::exists(PlayerPath()));
+		REQUIRE(std::filesystem::exists(BuiltPlayer()));
 
 		const Player probe(probe_play_ms, nullptr);
 
@@ -335,7 +401,7 @@ namespace
 
 TEST_SUITE("AudioGuard")
 {
-	TEST_CASE("AudioGuard mutes a process in its job and unmutes it when destroyed")
+	TEST_CASE("AudioGuard mutes a process it owns and leaves it muted when destroyed")
 	{
 		if (!HearableAudio())
 			return;
@@ -347,14 +413,132 @@ TEST_SUITE("AudioGuard")
 		REQUIRE(player.Started());
 
 		{
-			const Guard guard(scene.job);
+			const Guard guard(InJob(scene.job));
 
 			CHECK(WaitFor([&player]() { return player.IsMuted(); }));
 			CHECK(std::filesystem::exists(scene.Ledger()));
 		}
 
-		CHECK(WaitFor([&player]() { return player.IsHeard(); }));
-		CHECK_FALSE(std::filesystem::exists(scene.Ledger()));
+		CHECK(HoldsFor([&player]() { return player.IsMuted(); }));
+		CHECK(scene.LedgerEntries() == 1);
+	}
+
+	TEST_CASE("AudioGuard mutes a process it owns that is in no job and leaves the same exe heard elsewhere")
+	{
+		if (!HearableAudio())
+			return;
+
+		const Scene scene;
+		const Player owned(long_play_ms, nullptr);
+		const Player other(long_play_ms, nullptr);
+		REQUIRE(owned.Started());
+		REQUIRE(other.Started());
+
+		const Guard guard(Only(owned.pid));
+
+		CHECK(WaitFor([&owned]() { return owned.IsMuted(); }));
+		REQUIRE(WaitFor([&other]() { return other.HasSession(); }));
+		CHECK(HoldsFor([&owned, &other]() { return owned.IsMuted() && other.IsHeard(); }));
+	}
+
+	TEST_CASE("AudioGuard keeps a process muted when another guard of it goes, and clears the mute once it ends")
+	{
+		if (!HearableAudio())
+			return;
+
+		const Scene scene;
+		std::optional<Player> owned;
+		owned.emplace(long_play_ms, nullptr);
+		REQUIRE(owned->Started());
+
+		std::optional<Guard> first;
+		first.emplace(Only(owned->pid));
+		REQUIRE(WaitFor([&owned]() { return owned->IsMuted(); }));
+
+		const Guard second(Only(owned->pid));
+		CHECK(HoldsFor([&owned]() { return owned->IsMuted(); }));
+		CHECK(scene.LedgerEntries() == 1);
+
+		first.reset();
+		CHECK(HoldsFor([&owned]() { return owned->IsMuted(); }));
+
+		owned.reset();
+		CHECK(WaitFor([&scene]() { return !std::filesystem::exists(scene.Ledger()); }));
+
+		const Player next(long_play_ms, nullptr);
+		REQUIRE(next.Started());
+		REQUIRE(WaitFor([&next]() { return next.HasSession(); }));
+		CHECK(HoldsFor([&next]() { return next.IsHeard(); }));
+	}
+
+	TEST_CASE("AudioGuard takes over a live process an earlier guard muted")
+	{
+		if (!HearableAudio())
+			return;
+
+		const Scene scene;
+		std::optional<Player> owned;
+		owned.emplace(long_play_ms, nullptr);
+		REQUIRE(owned->Started());
+
+		{
+			const Guard earlier(Only(owned->pid));
+			REQUIRE(WaitFor([&owned]() { return owned->IsMuted(); }));
+		}
+
+		const Guard later(Nothing);
+		CHECK(HoldsFor([&owned]() { return owned->IsMuted(); }));
+
+		owned.reset();
+		CHECK(WaitFor([&scene]() { return !std::filesystem::exists(scene.Ledger()); }));
+
+		const Player next(long_play_ms, nullptr);
+		REQUIRE(next.Started());
+		REQUIRE(WaitFor([&next]() { return next.HasSession(); }));
+		CHECK(HoldsFor([&next]() { return next.IsHeard(); }));
+	}
+
+	TEST_CASE("AudioGuard does not take a process for one in its ledger that had the same id")
+	{
+		if (!HearableAudio())
+			return;
+
+		const Scene scene;
+		const Player reused(long_play_ms, nullptr);
+		REQUIRE(reused.Started());
+		REQUIRE(WaitFor([&reused]() { return reused.HasSession(); }));
+		REQUIRE(MuteByHand(reused.pid));
+
+		scene.WriteLedger(ImagePath(reused.process), reused.pid, other_start);
+
+		const Guard guard(Nothing);
+
+		CHECK(WaitFor([&reused]() { return reused.IsHeard(); }));
+		CHECK(HoldsFor([&reused]() { return reused.IsHeard(); }));
+	}
+
+	TEST_CASE("AudioGuard gives the sound back to a process that becomes exempt after it was muted")
+	{
+		if (!HearableAudio())
+			return;
+
+		const Scene scene;
+		const Player demo(long_play_ms, nullptr);
+		REQUIRE(demo.Started());
+
+		std::atomic<bool> registered = false;
+		const Guard guard(
+			Only(demo.pid),
+			[&registered](unsigned long) { return registered.load(); });
+
+		REQUIRE(WaitFor([&demo]() { return demo.IsMuted(); }));
+
+		registered = true;
+		CHECK(WaitFor([&demo]() { return demo.IsHeard(); }));
+		CHECK(WaitFor([&scene]() { return !std::filesystem::exists(scene.Ledger()); }));
+
+		registered = false;
+		CHECK(HoldsFor([&demo]() { return demo.IsHeard(); }));
 	}
 
 	TEST_CASE("AudioGuard leaves processes outside its job and exempt ones heard")
@@ -371,7 +555,7 @@ TEST_SUITE("AudioGuard")
 		REQUIRE(exempt.Started());
 
 		const DWORD exemptPid = exempt.pid;
-		const Guard guard(scene.job, [exemptPid](unsigned long process) { return process == exemptPid; });
+		const Guard guard(InJob(scene.job), [exemptPid](unsigned long process) { return process == exemptPid; });
 
 		REQUIRE(WaitFor([&outside, &exempt]() { return outside.HasSession() && exempt.HasSession(); }));
 		CHECK(HoldsFor([&outside]() { return outside.IsHeard(); }));
@@ -386,7 +570,7 @@ TEST_SUITE("AudioGuard")
 		const Scene scene;
 		REQUIRE(scene.job != nullptr);
 
-		const Guard guard(scene.job);
+		const Guard guard(InJob(scene.job));
 		{
 			const Player first(short_play_ms, scene.job);
 			REQUIRE(first.Started());
@@ -429,7 +613,7 @@ TEST_SUITE("AudioGuard")
 
 		scene.WriteLedger(ImagePath(leftover.process), crashed);
 
-		const Guard guard(scene.job);
+		const Guard guard(InJob(scene.job));
 
 		CHECK(WaitFor([&leftover]() { return leftover.IsHeard(); }));
 		CHECK(WaitFor([&scene]() { return !std::filesystem::exists(scene.Ledger()); }));
@@ -446,7 +630,7 @@ TEST_SUITE("AudioGuard")
 		const std::filesystem::path exe = scene.folder.folder / raced_player_name;
 		std::filesystem::copy_file(PlayerPath(), exe);
 
-		const Guard guard(scene.job);
+		const Guard guard(InJob(scene.job));
 
 		for (int round = 0; round < race_rounds; round++)
 		{
@@ -476,7 +660,7 @@ TEST_SUITE("AudioGuard")
 		const Scene scene;
 		REQUIRE(scene.job != nullptr);
 
-		const Guard guard(scene.job);
+		const Guard guard(InJob(scene.job));
 		const Player guarded(long_play_ms, scene.job);
 		REQUIRE(guarded.Started());
 		REQUIRE(WaitFor([&guarded]() { return guarded.IsMuted(); }));
@@ -518,7 +702,7 @@ TEST_SUITE("AudioGuard")
 
 		scene.WriteLedger(ImagePath(first.process), crashed);
 
-		const Guard guard(scene.job);
+		const Guard guard(InJob(scene.job));
 
 		CHECK(WaitFor([&first, &second]() { return first.IsHeard() && second.IsHeard(); }));
 	}
@@ -530,7 +714,7 @@ TEST_SUITE("AudioGuard")
 
 		const Scene scene;
 		REQUIRE(scene.job != nullptr);
-		const Guard guard(scene.job);
+		const Guard guard(InJob(scene.job));
 
 		CHECK(Loom::Testing::MutedFromOutside(PlayerPath(), scene.job));
 	}

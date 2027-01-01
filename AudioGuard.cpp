@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +35,7 @@ namespace Loom
 
 		constexpr GUID mute_context = { 0x5c1a3e0b, 0x8d47, 0x4f2e, { 0x9a, 0x6b, 0xc0, 0xde, 0x0a, 0x0d, 0x10, 0xa1 } };
 		constexpr DWORD poll_ms = 500;
+		constexpr ULONGLONG recheck_ms = 2000;
 		constexpr size_t path_capacity = 32768;
 		constexpr const wchar_t* local_app_data = L"LOCALAPPDATA";
 		constexpr const wchar_t* ledger_folder = L"Corrin Code";
@@ -43,6 +45,7 @@ namespace Loom
 		constexpr const char* exe_key = "exe";
 		constexpr const char* pid_key = "pid";
 		constexpr const char* session_key = "session";
+		constexpr const char* start_key = "start";
 		constexpr int json_indent = 1;
 
 		#pragma endregion
@@ -89,33 +92,22 @@ namespace Loom
 				&& std::equal(left.begin(), left.end(), right.begin(), [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
 		};
 
-		bool RunningAs(DWORD pid, const std::wstring& exe)
+		// Whether the process with this id, image and start time still runs. No start time counts as not running.
+		bool RunningAs(DWORD pid, const std::wstring& exe, int64_t start)
 		{
+			if (start == 0)
+				return false;
+
 			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
 
 			if (process == nullptr)
 				return false;
 
-			const bool running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+			const bool running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT && Process::StartTime(process) == start;
 
 			CloseHandle(process);
 
 			return running && SamePath(ImagePath(pid), exe);
-		};
-
-		bool InJob(DWORD pid, HANDLE job)
-		{
-			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-
-			if (process == nullptr)
-				return false;
-
-			BOOL inside = FALSE;
-			const bool member = IsProcessInJob(process, job, &inside) && inside;
-
-			CloseHandle(process);
-
-			return member;
 		};
 
 		std::wstring TakeString(LPWSTR text)
@@ -136,6 +128,7 @@ namespace Loom
 			std::wstring exe;
 			DWORD pid;
 			std::wstring session;
+			int64_t start;
 		};
 
 		std::filesystem::path LedgerPath()
@@ -171,7 +164,8 @@ namespace Loom
 					entries.push_back({
 						Text::Wide(item.value(exe_key, std::string())),
 						(DWORD)item.value(pid_key, 0ull),
-						Text::Wide(item.value(session_key, std::string())) });
+						Text::Wide(item.value(session_key, std::string())),
+						item.value(start_key, 0ll) });
 
 			return entries;
 		};
@@ -192,7 +186,8 @@ namespace Loom
 				document.push_back({
 					{ exe_key, Text::Narrow(entry.exe) },
 					{ pid_key, entry.pid },
-					{ session_key, Text::Narrow(entry.session) } });
+					{ session_key, Text::Narrow(entry.session) },
+					{ start_key, entry.start } });
 
 			std::filesystem::create_directories(path.parent_path(), code);
 
@@ -229,7 +224,7 @@ namespace Loom
 
 		#pragma region Sessions
 
-		class Wake final : public IAudioSessionNotification, public IAudioSessionEvents
+		class Wake final : public IAudioSessionNotification, public IAudioSessionEvents, public IMMNotificationClient
 		{
 		public:
 			explicit Wake(HANDLE event) : m_event(event) { };
@@ -238,6 +233,8 @@ namespace Loom
 			{
 				if (id == __uuidof(IAudioSessionEvents))
 					*result = static_cast<IAudioSessionEvents*>(this);
+				else if (id == __uuidof(IMMNotificationClient))
+					*result = static_cast<IMMNotificationClient*>(this);
 				else if (id == __uuidof(IUnknown) || id == __uuidof(IAudioSessionNotification))
 					*result = static_cast<IAudioSessionNotification*>(this);
 				else
@@ -283,6 +280,32 @@ namespace Loom
 				return S_OK;
 			};
 
+			HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override
+			{
+				SetEvent(m_event);
+				return S_OK;
+			};
+
+			HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override
+			{
+				SetEvent(m_event);
+				return S_OK;
+			};
+
+			HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override
+			{
+				SetEvent(m_event);
+				return S_OK;
+			};
+
+			HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override
+			{
+				SetEvent(m_event);
+				return S_OK;
+			};
+
+			HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; };
+
 			HRESULT STDMETHODCALLTYPE OnDisplayNameChanged(LPCWSTR, LPCGUID) override { return S_OK; };
 			HRESULT STDMETHODCALLTYPE OnIconPathChanged(LPCWSTR, LPCGUID) override { return S_OK; };
 			HRESULT STDMETHODCALLTYPE OnSimpleVolumeChanged(float, BOOL, LPCGUID) override { return S_OK; };
@@ -312,17 +335,20 @@ namespace Loom
 			return enumerator;
 		};
 
-		std::unordered_map<std::wstring, ComPtr<IAudioSessionManager2>> Managers(
+		using ManagerMap = std::unordered_map<std::wstring, ComPtr<IAudioSessionManager2>>;
+
+		// The session manager of each active render device, reusing the known ones, or nothing when the devices cannot be listed.
+		std::optional<ManagerMap> Managers(
 			IMMDeviceEnumerator* enumerator,
-			std::unordered_map<std::wstring, ComPtr<IAudioSessionManager2>>& known,
+			ManagerMap& known,
 			IAudioSessionNotification* wake)
 		{
-			std::unordered_map<std::wstring, ComPtr<IAudioSessionManager2>> current;
+			ManagerMap current;
 			ComPtr<IMMDeviceCollection> devices;
 			UINT count = 0;
 
 			if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices)) || FAILED(devices->GetCount(&count)))
-				return current;
+				return std::nullopt;
 
 			for (UINT index = 0; index < count; ++index)
 			{
@@ -360,14 +386,15 @@ namespace Loom
 			return current;
 		};
 
-		std::vector<Session> SessionsOf(IAudioSessionManager2* manager)
+		// The device's sessions, or nothing when its list cannot be read (the audio service went away).
+		std::optional<std::vector<Session>> SessionsOf(IAudioSessionManager2* manager)
 		{
 			std::vector<Session> sessions;
 			ComPtr<IAudioSessionEnumerator> list;
 			int count = 0;
 
 			if (FAILED(manager->GetSessionEnumerator(&list)) || FAILED(list->GetCount(&count)))
-				return sessions;
+				return std::nullopt;
 
 			for (int index = 0; index < count; ++index)
 			{
@@ -407,6 +434,12 @@ namespace Loom
 			return SUCCEEDED(control->GetState(&state)) && state == AudioSessionStateExpired;
 		};
 
+		struct Outsider
+		{
+			bool exempt;
+			ULONGLONG recheck;
+		};
+
 		struct Tracked
 		{
 			DWORD pid;
@@ -429,7 +462,7 @@ namespace Loom
 
 			return std::any_of(entries.begin(), entries.end(), [pid](const Entry& entry)
 			{
-				return entry.pid == pid && RunningAs(entry.pid, entry.exe);
+				return entry.pid == pid && RunningAs(entry.pid, entry.exe, entry.start);
 			});
 		};
 
@@ -437,8 +470,10 @@ namespace Loom
 	};
 
 
-	Process::AudioGuard::AudioGuard(void* job, std::function<bool(unsigned long process)> exempt)
-		: m_job(job)
+	Process::AudioGuard::AudioGuard(
+		std::function<bool(unsigned long process)> owns,
+		std::function<bool(unsigned long process)> exempt)
+		: m_owns(std::move(owns))
 		, m_exempt(std::move(exempt))
 		, m_stop(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 		, m_worker(&AudioGuard::Run, this)
@@ -460,11 +495,15 @@ namespace Loom
 		if (enumerator == nullptr)
 			return std::nullopt;
 
-		std::unordered_map<std::wstring, ComPtr<IAudioSessionManager2>> none;
+		ManagerMap none;
+		const std::optional<ManagerMap> managers = Managers(enumerator.Get(), none, nullptr);
 		std::optional<bool> result;
 
-		for (const auto& [id, manager] : Managers(enumerator.Get(), none, nullptr))
-			for (const Session& session : SessionsOf(manager.Get()))
+		if (!managers)
+			return result;
+
+		for (const auto& [id, manager] : *managers)
+			for (const Session& session : SessionsOf(manager.Get()).value_or(std::vector<Session>()))
 				if (session.pid == pid)
 					result = result.value_or(true) && IsMuted(session.control.Get());
 
@@ -474,10 +513,9 @@ namespace Loom
 	void Process::AudioGuard::Run()
 	{
 		const ComScope com;
-		const ComPtr<IMMDeviceEnumerator> enumerator = Enumerator();
 		const std::unique_ptr<void, HandleCloser> wakeEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr));
 
-		if (enumerator == nullptr || wakeEvent == nullptr)
+		if (wakeEvent == nullptr)
 			return;
 
 		ComPtr<IAudioSessionNotification> wake;
@@ -486,12 +524,56 @@ namespace Loom
 		ComPtr<IAudioSessionEvents> expiry;
 		wake.As(&expiry);
 
-		std::unordered_map<std::wstring, ComPtr<IAudioSessionManager2>> managers;
+		ComPtr<IMMNotificationClient> deviceChanges;
+		wake.As(&deviceChanges);
+
+		ComPtr<IMMDeviceEnumerator> enumerator;
+		ManagerMap managers;
 		std::vector<Tracked> tracked;
 		std::unordered_set<std::wstring> pending;
-		std::unordered_set<std::wstring> outsiders;
+		std::unordered_map<std::wstring, Outsider> outsiders;
 		std::vector<std::wstring> released;
 		bool first = true;
+
+		const auto dropDevices = [&enumerator, &managers, &wake, &deviceChanges]()
+		{
+			for (const auto& [id, manager] : managers)
+				manager->UnregisterSessionNotification(wake.Get());
+
+			managers.clear();
+
+			if (enumerator != nullptr)
+			{
+				enumerator->UnregisterEndpointNotificationCallback(deviceChanges.Get());
+				enumerator.Reset();
+			}
+		};
+
+		// Lists the devices' managers, making the enumerator again after the audio service went away. False when it cannot.
+		const auto refresh = [&enumerator, &managers, &wake, &deviceChanges, &dropDevices]()
+		{
+			if (enumerator == nullptr)
+			{
+				enumerator = Enumerator();
+
+				if (enumerator == nullptr)
+					return false;
+
+				enumerator->RegisterEndpointNotificationCallback(deviceChanges.Get());
+			}
+
+			std::optional<ManagerMap> current = Managers(enumerator.Get(), managers, wake.Get());
+
+			if (!current)
+			{
+				dropDevices();
+				return false;
+			}
+
+			managers = std::move(*current);
+
+			return true;
+		};
 
 		const auto unmute = [&expiry](Tracked& item)
 		{
@@ -510,7 +592,7 @@ namespace Loom
 		UpdateLedger([&pending](std::vector<Entry>& entries)
 		{
 			for (const Entry& entry : entries)
-				if (!RunningAs(entry.pid, entry.exe))
+				if (!RunningAs(entry.pid, entry.exe, entry.start))
 					pending.insert(entry.exe);
 		});
 
@@ -570,119 +652,191 @@ namespace Loom
 			volume->SetMute(FALSE, &mute_context);
 		};
 
-		const HANDLE waits[] = { (HANDLE)m_stop, wakeEvent.get() };
-
-		do
+		// Undoes the mute a guard left on a session that turned exempt.
+		const auto undo = [&forget](const Session& session)
 		{
-			managers = Managers(enumerator.Get(), managers, wake.Get());
+			ComPtr<ISimpleAudioVolume> volume;
 
-			std::unordered_set<std::wstring> seen;
-			std::unordered_set<DWORD> ours;
-			std::vector<Session> fresh;
-			std::unordered_set<std::wstring> settled;
+			if (SUCCEEDED(session.control.As(&volume)))
+				volume->SetMute(FALSE, &mute_context);
 
-			for (const Tracked& item : tracked)
-				ours.insert(item.pid);
+			forget(session.id);
+		};
 
-			for (const auto& [deviceId, manager] : managers)
-				for (const Session& session : SessionsOf(manager.Get()))
+		const auto owned = [this](const DWORD pid)
+		{
+			return (m_owns && m_owns(pid)) || LedgerHolds(pid);
+		};
+
+		const HANDLE waits[] = { (HANDLE)m_stop, wakeEvent.get() };
+		bool last = false;
+
+		while (true)
+		{
+			if (refresh())
+			{
+				std::unordered_set<std::wstring> seen;
+				std::unordered_set<DWORD> ours;
+				std::vector<Session> fresh;
+				std::unordered_set<std::wstring> settled;
+				std::vector<std::wstring> broken;
+
+				for (const Tracked& item : tracked)
+					ours.insert(item.pid);
+
+				for (const auto& [deviceId, manager] : managers)
 				{
-					if (Expired(session.control.Get()))
-						continue;
+					const std::optional<std::vector<Session>> sessions = SessionsOf(manager.Get());
 
-					seen.insert(session.id);
-
-					const auto known = std::find_if(tracked.begin(), tracked.end(), [&session](const Tracked& item) { return item.id == session.id; });
-
-					if (known != tracked.end())
+					if (!sessions)
 					{
-						if (!IsMuted(session.control.Get()))
-							known->volume->SetMute(TRUE, &mute_context);
-
+						broken.push_back(deviceId);
 						continue;
 					}
 
-					if (!InJob(session.pid, (HANDLE)m_job) || (m_exempt && m_exempt(session.pid)))
+					for (const Session& session : *sessions)
 					{
-						const bool arrived = outsiders.insert(session.id).second;
+						if (Expired(session.control.Get()))
+							continue;
 
-						sweep(session, ours, arrived && !first, settled);
+						seen.insert(session.id);
 
-						if (arrived)
-							fresh.push_back(session);
+						const auto known = std::find_if(tracked.begin(), tracked.end(), [&session](const Tracked& item) { return item.id == session.id; });
 
-						continue;
+						if (known != tracked.end())
+						{
+							if (m_exempt && m_exempt(known->pid))
+							{
+								unmute(*known);
+								forget(known->id);
+								outsiders.emplace(session.id, Outsider{ true, 0 });
+								tracked.erase(known);
+							}
+							else if (!IsMuted(session.control.Get()))
+								known->volume->SetMute(TRUE, &mute_context);
+
+							continue;
+						}
+
+						const auto outsider = outsiders.find(session.id);
+						const ULONGLONG now = GetTickCount64();
+
+						if (outsider != outsiders.end())
+						{
+							bool turned = false;
+
+							if (!outsider->second.exempt && now >= outsider->second.recheck)
+							{
+								outsider->second.recheck = now + recheck_ms;
+								turned = !(m_exempt && m_exempt(session.pid)) && owned(session.pid);
+							}
+
+							if (!turned)
+							{
+								sweep(session, ours, false, settled);
+								continue;
+							}
+
+							outsiders.erase(outsider);
+						}
+						else
+						{
+							const bool exempt = m_exempt && m_exempt(session.pid);
+
+							if (exempt || !owned(session.pid))
+							{
+								outsiders.emplace(session.id, Outsider{ exempt, now + recheck_ms });
+
+								if (exempt && LedgerHolds(session.pid))
+									undo(session);
+
+								sweep(session, ours, !first, settled);
+								fresh.push_back(session);
+
+								continue;
+							}
+						}
+
+						ComPtr<ISimpleAudioVolume> volume;
+						const HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, session.pid);
+
+						if (process == nullptr || FAILED(session.control.As(&volume)))
+						{
+							if (process != nullptr)
+								CloseHandle(process);
+
+							continue;
+						}
+
+						const Entry entry{ ImagePath(session.pid), session.pid, session.id, Process::StartTime(process) };
+						const bool flipped = !IsMuted(session.control.Get()) || LedgerHolds(session.pid);
+
+						UpdateLedger([&entry](std::vector<Entry>& entries)
+						{
+							std::erase_if(entries, [&entry](const Entry& item) { return item.session == entry.session; });
+							entries.push_back(entry);
+						});
+						volume->SetMute(TRUE, &mute_context);
+						session.control->RegisterAudioSessionNotification(expiry.Get());
+						tracked.push_back({ session.pid, session.id, session.control, volume, std::unique_ptr<void, HandleCloser>(process), entry.exe, flipped });
+						ours.insert(session.pid);
 					}
-
-					ComPtr<ISimpleAudioVolume> volume;
-					const HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, session.pid);
-
-					if (process == nullptr || FAILED(session.control.As(&volume)))
-					{
-						if (process != nullptr)
-							CloseHandle(process);
-
-						continue;
-					}
-
-					const Entry entry{ ImagePath(session.pid), session.pid, session.id };
-					const bool flipped = !IsMuted(session.control.Get());
-
-					UpdateLedger([&entry](std::vector<Entry>& entries) { entries.push_back(entry); });
-					volume->SetMute(TRUE, &mute_context);
-					session.control->RegisterAudioSessionNotification(expiry.Get());
-					tracked.push_back({ session.pid, session.id, session.control, volume, std::unique_ptr<void, HandleCloser>(process), entry.exe, flipped });
-					ours.insert(session.pid);
 				}
 
-			if (!first)
-				for (const Session& session : fresh)
-					release(session);
-
-			for (const std::wstring& exe : settled)
-			{
-				pending.erase(exe);
-				UpdateLedger([&exe](std::vector<Entry>& entries)
+				for (const std::wstring& deviceId : broken)
 				{
-					std::erase_if(entries, [&exe](const Entry& entry) { return SamePath(entry.exe, exe) && !RunningAs(entry.pid, entry.exe); });
+					managers.at(deviceId)->UnregisterSessionNotification(wake.Get());
+					managers.erase(deviceId);
+				}
+
+				if (!first)
+					for (const Session& session : fresh)
+						release(session);
+
+				for (const std::wstring& exe : settled)
+				{
+					pending.erase(exe);
+					UpdateLedger([&exe](std::vector<Entry>& entries)
+					{
+						std::erase_if(entries, [&exe](const Entry& entry) { return SamePath(entry.exe, exe) && !RunningAs(entry.pid, entry.exe, entry.start); });
+					});
+				}
+
+				const bool complete = broken.empty();
+
+				if (complete)
+					std::erase_if(outsiders, [&seen](const auto& item) { return !seen.contains(item.first); });
+
+				first = false;
+
+				const auto exited = std::stable_partition(tracked.begin(), tracked.end(), [&seen, complete](const Tracked& item)
+				{
+					return WaitForSingleObject(item.process.get(), 0) == WAIT_TIMEOUT && (seen.contains(item.id) || !complete);
 				});
+
+				released.clear();
+
+				for (auto item = exited; item != tracked.end(); ++item)
+				{
+					if (item->flipped)
+						released.push_back(item->exe);
+
+					unmute(*item);
+					forget(item->id);
+				}
+
+				tracked.erase(exited, tracked.end());
 			}
 
-			std::erase_if(outsiders, [&seen](const std::wstring& id) { return !seen.contains(id); });
-			first = false;
+			if (last)
+				break;
 
-			const auto gone = std::stable_partition(tracked.begin(), tracked.end(), [&seen](const Tracked& item)
-			{
-				return seen.contains(item.id);
-			});
-
-			const auto exited = std::stable_partition(tracked.begin(), gone, [](const Tracked& item)
-			{
-				return WaitForSingleObject(item.process.get(), 0) == WAIT_TIMEOUT;
-			});
-
-			released.clear();
-
-			for (auto item = exited; item != tracked.end(); ++item)
-			{
-				if (item->flipped)
-					released.push_back(item->exe);
-
-				unmute(*item);
-				forget(item->id);
-			}
-
-			tracked.erase(exited, tracked.end());
-		}
-		while (WaitForMultipleObjects((DWORD)std::size(waits), waits, FALSE, poll_ms) != WAIT_OBJECT_0);
-
-		for (Tracked& item : tracked)
-		{
-			unmute(item);
-			forget(item.id);
+			last = WaitForMultipleObjects((DWORD)std::size(waits), waits, FALSE, poll_ms) == WAIT_OBJECT_0;
 		}
 
-		for (const auto& [id, manager] : managers)
-			manager->UnregisterSessionNotification(wake.Get());
+		for (const Tracked& item : tracked)
+			item.control->UnregisterAudioSessionNotification(expiry.Get());
+
+		dropDevices();
 	};
 };

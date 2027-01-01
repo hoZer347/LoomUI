@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -19,6 +20,8 @@ namespace
 	constexpr int usage_error = 2;
 	constexpr int audio_error = 3;
 	constexpr int go_error = 4;
+	constexpr int start_error = 5;
+	constexpr const wchar_t* start_argument = L"--start";
 	constexpr int success = 0;
 	constexpr DWORD go_wait_ms = 60000;
 
@@ -35,6 +38,30 @@ namespace
 		CloseHandle(go);
 
 		return signalled;
+	};
+
+	// Runs this exe again from the path and arguments given, as its child, and waits for it.
+	int Start(
+		int count,
+		wchar_t** arguments)
+	{
+		std::wstring command;
+
+		for (int index = 0; index < count; index++)
+			command += L"\"" + std::wstring(arguments[index]) + L"\" ";
+
+		STARTUPINFOW startup{ };
+		startup.cb = sizeof(startup);
+		PROCESS_INFORMATION child{ };
+
+		if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child))
+			return start_error;
+
+		WaitForSingleObject(child.hProcess, INFINITE);
+		CloseHandle(child.hThread);
+		CloseHandle(child.hProcess);
+
+		return success;
 	};
 
 	bool Play(DWORD duration)
@@ -92,6 +119,9 @@ namespace
 int wmain(int count, wchar_t** arguments)
 {
 	DWORD duration = default_duration_ms;
+
+	if (count > 2 && std::wcscmp(arguments[1], start_argument) == 0)
+		return Start(count - 2, arguments + 2);
 
 	if (count > 3)
 		return usage_error;
