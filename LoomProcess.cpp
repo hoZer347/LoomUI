@@ -759,6 +759,179 @@ namespace Loom
 		};
 	};
 
+	namespace
+	{
+		constexpr wchar_t launch_variable[] = L"LOOM_LAUNCH";
+		constexpr size_t max_launch_digits = 18;
+		constexpr size_t launch_fields = 4;
+		constexpr SIZE_T max_environment_bytes = 4 * 1024 * 1024;
+		constexpr ULONG basic_information_class = 0;
+		constexpr SIZE_T parameters_environment_offset = 0x80;
+		constexpr SIZE_T parameters_environment_size_offset = 0x3F0;
+		static_assert(sizeof(void*) == 8, "the offsets are those of a 64-bit process");
+
+		bool IsLaunchEntry(const wchar_t* entry, const size_t length)
+		{
+			constexpr size_t name_length = std::size(launch_variable) - 1;
+
+			return length > name_length
+				&& entry[name_length] == L'='
+				&& _wcsnicmp(entry, launch_variable, name_length) == 0;
+		};
+
+		// The part of the entry before its equals sign, which an entry like "=C:" starts past.
+		std::wstring_view EntryName(const std::wstring& entry)
+		{
+			const size_t equals = entry.find(L'=', 1);
+
+			return std::wstring_view(entry).substr(0, equals);
+		};
+
+		std::optional<Process::Marker> ParseLaunch(std::wstring_view text)
+		{
+			std::array<uint64_t, launch_fields> numbers{ };
+
+			for (size_t index = 0; index < numbers.size(); index++)
+			{
+				const size_t end = text.find(L' ');
+
+				if ((end == std::wstring_view::npos) != (index + 1 == numbers.size()))
+					return std::nullopt;
+
+				const std::wstring_view part = text.substr(0, end);
+
+				if (part.empty() || part.size() > max_launch_digits)
+					return std::nullopt;
+
+				for (const wchar_t digit : part)
+				{
+					if (digit < L'0' || digit > L'9')
+						return std::nullopt;
+
+					numbers[index] = numbers[index] * 10 + (uint64_t)(digit - L'0');
+				};
+
+				if (end != std::wstring_view::npos)
+					text = text.substr(end + 1);
+			};
+
+			if (numbers[0] > UINT32_MAX || numbers[2] > UINT32_MAX || numbers[3] > UINT32_MAX)
+				return std::nullopt;
+
+			return Process::Marker{ (uint32_t)numbers[0], (int64_t)numbers[1], (uint32_t)numbers[2], (uint32_t)numbers[3] };
+		};
+
+		template<class Value>
+		bool ReadValue(
+			HANDLE process,
+			const void* at,
+			Value& value)
+		{
+			SIZE_T read = 0;
+
+			return ReadProcessMemory(process, at, &value, sizeof(value), &read) && read == sizeof(value);
+		};
+
+		std::optional<Process::Marker> EnvironmentLaunch(HANDLE process)
+		{
+			using Query = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+			const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+			const Query query = ntdll != nullptr ? (Query)GetProcAddress(ntdll, "NtQueryInformationProcess") : nullptr;
+			PROCESS_BASIC_INFORMATION information{ };
+			ULONG returned = 0;
+
+			if (query == nullptr
+				|| query(process, basic_information_class, &information, sizeof(information), &returned) < 0
+				|| information.PebBaseAddress == nullptr)
+				return std::nullopt;
+
+			const char* parameters = nullptr;
+
+			if (!ReadValue(process, (const char*)information.PebBaseAddress + offsetof(PEB, ProcessParameters), parameters) || parameters == nullptr)
+				return std::nullopt;
+
+			const wchar_t* environment = nullptr;
+			SIZE_T bytes = 0;
+
+			if (!ReadValue(process, parameters + parameters_environment_offset, environment)
+				|| !ReadValue(process, parameters + parameters_environment_size_offset, bytes)
+				|| environment == nullptr
+				|| bytes < sizeof(wchar_t)
+				|| bytes > max_environment_bytes)
+				return std::nullopt;
+
+			std::vector<wchar_t> block(bytes / sizeof(wchar_t));
+			SIZE_T read = 0;
+
+			if (!ReadProcessMemory(process, environment, block.data(), block.size() * sizeof(wchar_t), &read) || read != block.size() * sizeof(wchar_t))
+				return std::nullopt;
+
+			const wchar_t* const end = block.data() + block.size();
+
+			for (const wchar_t* at = block.data(); at < end && *at != L'\0';)
+			{
+				const size_t length = wcsnlen(at, (size_t)(end - at));
+
+				if (at + length == end)
+					return std::nullopt;
+
+				if (IsLaunchEntry(at, length))
+					return ParseLaunch(std::wstring_view(at + std::size(launch_variable), length - std::size(launch_variable)));
+
+				at += length + 1;
+			};
+
+			return std::nullopt;
+		};
+	};
+
+	std::wstring Process::EnvironmentWith(const Marker& marker)
+	{
+		std::vector<std::wstring> entries;
+		wchar_t* const block = GetEnvironmentStringsW();
+
+		if (block != nullptr)
+		{
+			for (const wchar_t* at = block; *at != L'\0'; at += wcslen(at) + 1)
+				if (!IsLaunchEntry(at, wcslen(at)))
+					entries.emplace_back(at);
+
+			FreeEnvironmentStringsW(block);
+		};
+
+		entries.push_back(std::wstring(launch_variable) + L'=' + std::to_wstring(marker.launcher) + L' '
+			+ std::to_wstring(marker.launcherStart) + L' ' + std::to_wstring(marker.sequence) + L' ' + std::to_wstring(marker.kind));
+
+		std::stable_sort(entries.begin(), entries.end(), [](const std::wstring& first, const std::wstring& second)
+		{
+			const std::wstring_view left = EntryName(first);
+			const std::wstring_view right = EntryName(second);
+
+			return CompareStringOrdinal(left.data(), (int)left.size(), right.data(), (int)right.size(), TRUE) == CSTR_LESS_THAN;
+		});
+
+		std::wstring result;
+
+		for (const std::wstring& entry : entries)
+		{
+			result += entry;
+			result += L'\0';
+		};
+
+		result += L'\0';
+
+		return result;
+	};
+
+	std::optional<Process::Marker> Process::LaunchOfProcess(void* process)
+	{
+		if (const std::optional<Marker> marker = MarkerOfProcess(process))
+			return marker;
+
+		return process != nullptr ? EnvironmentLaunch((HANDLE)process) : std::nullopt;
+	};
+
 	Process::Marker Process::NewMarker(uint32_t kind)
 	{
 		static const int64_t launcherStart = StartTime(GetCurrentProcess());
@@ -1127,10 +1300,13 @@ namespace Loom
 
 		PROCESS_INFORMATION process{ };
 
+		const Marker marker = NewMarker(contained_kind);
+		std::wstring environment = EnvironmentWith(marker);
+
 		const BOOL started = CreateProcessW(
 			executable.c_str(), line.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-			nullptr, workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
+			CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+			environment.data(), workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
 			&startup.StartupInfo, &process);
 
 		const DWORD startError = GetLastError();
@@ -1143,8 +1319,6 @@ namespace Loom
 			CloseHandle(job);
 			return false;
 		};
-
-		const Marker marker = NewMarker(contained_kind);
 
 		if (!SetMarker(process.hProcess, marker))
 		{

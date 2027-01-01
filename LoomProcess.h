@@ -76,7 +76,8 @@ namespace Loom
 			void* stop = nullptr);
 
 		// Starts the executable hidden in a job that kills it on close, with its input and output
-		// (and error) on pipes. A desktop name puts it on that desktop. An extra job also holds the child
+		// (and error) on pipes. Its environment is the caller's with LOOM_LAUNCH set to the launch's marker
+		// (EnvironmentWith). A desktop name puts it on that desktop. An extra job also holds the child
 		// from its first instruction, as the parent of the job that kills it. On failure error says why.
 		static bool Launch(
 			const std::filesystem::path& executable,
@@ -165,6 +166,16 @@ namespace Loom
 
 		// The marker in the process's token default DACL, which its children inherit, or none.
 		static std::optional<Marker> MarkerOfProcess(void* process);
+
+		// The caller's environment as a block for CreateProcessW (CREATE_UNICODE_ENVIRONMENT): name=value entries
+		// sorted by name without case, each ended by a null, and a final null, with LOOM_LAUNCH set to
+		// "<launcher> <launcherStart> <sequence> <kind>" in decimal in place of any other. Programs that replace
+		// their token's default DACL (Git Bash) still pass this on to their children.
+		static std::wstring EnvironmentWith(const Marker& marker);
+
+		// The launch of the process: its token's marker, else the LOOM_LAUNCH in its environment, or none. The
+		// handle needs PROCESS_QUERY_LIMITED_INFORMATION, and PROCESS_VM_READ for the environment.
+		static std::optional<Marker> LaunchOfProcess(void* process);
 
 
 		// A marker of the kind for a new launch from this process.

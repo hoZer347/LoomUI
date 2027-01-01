@@ -142,6 +142,15 @@ int ProcessChild(int count, char** arguments)
 		return 0;
 	};
 
+	if (kind == "variable" && count > first_extra)
+	{
+		const char* const value = std::getenv(arguments[first_extra]);
+
+		Tell(target, value != nullptr ? value : "");
+		std::this_thread::sleep_for(child_hang);
+		return 0;
+	};
+
 	if (kind == "console")
 	{
 		const HWND window = GetConsoleWindow();
@@ -211,6 +220,48 @@ namespace
 	constexpr size_t class_capacity = 64;
 	constexpr size_t path_capacity = 1024;
 	constexpr const wchar_t* console_class = L"ConsoleWindowClass";
+	constexpr const wchar_t* launch_variable = L"LOOM_LAUNCH";
+	constexpr const wchar_t* kept_variable = L"LOOM_TEST_KEPT";
+	constexpr const wchar_t* kept_value = L"k\u00e9pt";
+
+	std::vector<std::wstring> Entries(const std::wstring& block)
+	{
+		std::vector<std::wstring> entries;
+
+		for (const wchar_t* entry = block.c_str(); *entry != L'\0'; entry += entries.back().size() + 1)
+			entries.push_back(entry);
+
+		return entries;
+	};
+
+	struct Variable final
+	{
+		Variable(
+			const wchar_t* name,
+			const wchar_t* value)
+			: m_name(name)
+		{
+			wchar_t before[path_capacity]{ };
+			const DWORD length = GetEnvironmentVariableW(name, before, DWORD(std::size(before)));
+
+			if (length > 0 && length < std::size(before))
+				m_before = before;
+
+			SetEnvironmentVariableW(name, value);
+		};
+
+		~Variable()
+		{
+			SetEnvironmentVariableW(m_name, m_before.has_value() ? m_before->c_str() : nullptr);
+		};
+
+		Variable(const Variable&) = delete;
+		Variable& operator=(const Variable&) = delete;
+
+	private:
+		const wchar_t* const m_name;
+		std::optional<std::wstring> m_before;
+	};
 
 	std::atomic<int> made = 0;
 
@@ -736,6 +787,66 @@ TEST_SUITE("Loom Process")
 		REQUIRE(child.started);
 		CHECK(Read(child.launched.output) == "printed\n");
 		CHECK(child.ExitCode() == DWORD(exit_code));
+	};
+
+	TEST_CASE("an environment made for a launch keeps the caller's and names that launch alone")
+	{
+		const Variable stale(launch_variable, L"1 2 3 0");
+		const Variable kept(kept_variable, kept_value);
+
+		const std::vector<std::wstring> entries = Entries(Process::EnvironmentWith(Process::NewMarker(Process::contained_kind)));
+		const std::wstring prefix = std::wstring(launch_variable) + L"=";
+
+		CHECK(std::count(entries.begin(), entries.end(), std::wstring(kept_variable) + L"=" + kept_value) == 1);
+		CHECK(std::count(entries.begin(), entries.end(), prefix + L"1 2 3 0") == 0);
+		CHECK(std::count_if(entries.begin(), entries.end(), [&prefix](const std::wstring& entry) { return entry.starts_with(prefix); }) == 1);
+	};
+
+	TEST_CASE("a launch is read from a child's environment when its token has lost the marker")
+	{
+		const Process::Marker marker = Process::NewMarker(Process::detached_kind);
+		std::wstring environment = Process::EnvironmentWith(marker);
+
+		for (const bool valid : { true, false })
+		{
+			const Variable broken(launch_variable, L"12 x");
+			std::wstring command = HangCommand();
+			STARTUPINFOW startup{ };
+			startup.cb = sizeof(startup);
+			PROCESS_INFORMATION information{ };
+
+			REQUIRE(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, valid ? environment.data() : nullptr, nullptr, &startup, &information));
+
+			HANDLE token = nullptr;
+			TOKEN_DEFAULT_DACL none{ };
+			CHECK(OpenProcessToken(information.hProcess, TOKEN_ADJUST_DEFAULT, &token));
+			CHECK(SetTokenInformation(token, TokenDefaultDacl, &none, sizeof(none)));
+			CloseHandle(token);
+			ResumeThread(information.hThread);
+
+			const std::optional<Process::Marker> read = Process::LaunchOfProcess(information.hProcess);
+
+			CHECK_FALSE(Process::MarkerOfProcess(information.hProcess).has_value());
+			CHECK(read.has_value() == valid);
+
+			if (read.has_value())
+				CHECK(*read == marker);
+
+			TerminateProcess(information.hProcess, ended_code);
+			CloseHandle(information.hThread);
+			CloseHandle(information.hProcess);
+		};
+	};
+
+	TEST_CASE("a launched child carries its launch in its environment as in its token")
+	{
+		Child child({ "--process-child", "variable", "-", "LOOM_LAUNCH" });
+		REQUIRE(child.started);
+
+		const std::optional<Process::Marker> marker = Process::MarkerOfProcess(child.launched.process);
+		REQUIRE(marker.has_value());
+
+		CHECK(ReadLine(child.launched.output) == std::to_string(marker->launcher) + " " + std::to_string(marker->launcherStart) + " " + std::to_string(marker->sequence) + " " + std::to_string(marker->kind));
 	};
 
 	TEST_CASE("what is written to a launched child's input reaches it in order, and writing nothing succeeds")
