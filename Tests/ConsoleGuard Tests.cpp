@@ -41,6 +41,8 @@ namespace
 	constexpr auto wait_limit = std::chrono::seconds(10) * load_slack;
 	constexpr auto wait_step = std::chrono::milliseconds(5);
 	constexpr auto helper_step = std::chrono::milliseconds(10);
+	constexpr auto show_delay = std::chrono::milliseconds(50);
+	constexpr const wchar_t* shown_property = L"Shown";
 	constexpr int helper_failed = 2;
 	constexpr int helper_not_owned = 3;
 	constexpr int window_size = 100;
@@ -121,6 +123,16 @@ namespace
 		return false;
 	};
 
+	// A real Terminal window also exists for a moment before it is shown.
+	void ShowTerminal(HWND terminal)
+	{
+		const auto shown = std::chrono::steady_clock::now() + show_delay;
+
+		Wait([shown]() { return std::chrono::steady_clock::now() >= shown; });
+		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		SetPropW(terminal, shown_property, terminal);
+	};
+
 	void Linger()
 	{
 		MSG message;
@@ -159,7 +171,7 @@ int FakeConsoleWindows(int count, char** arguments)
 		if (!Wait(owned))
 			return helper_failed;
 
-		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		ShowTerminal(terminal);
 		Linger();
 
 		return 0;
@@ -179,7 +191,7 @@ int FakeConsoleWindows(int count, char** arguments)
 		if (!terminal)
 			return helper_failed;
 
-		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		ShowTerminal(terminal);
 		Linger();
 
 		return 0;
@@ -197,7 +209,7 @@ int FakeConsoleWindows(int count, char** arguments)
 		if (!terminal)
 			return helper_failed;
 
-		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		ShowTerminal(terminal);
 		Linger();
 		CloseHandle(client);
 
@@ -216,7 +228,7 @@ int FakeConsoleWindows(int count, char** arguments)
 		if (!terminal)
 			return helper_failed;
 
-		ShowWindow(terminal, SW_SHOWNOACTIVATE);
+		ShowTerminal(terminal);
 		Linger();
 
 		for (const HANDLE each : events)
@@ -421,6 +433,13 @@ namespace
 			const HWND terminal = Terminal();
 
 			return terminal && IsWindowVisible(terminal);
+		};
+
+		bool TerminalHidden() const
+		{
+			const HWND terminal = Terminal();
+
+			return terminal && GetPropW(terminal, shown_property) && !IsWindowVisible(terminal);
 		};
 
 		bool InJob(HWND window) const
@@ -662,6 +681,7 @@ TEST_CASE("A ConsoleGuard hides a Terminal window whose pseudo consoles are all 
 	REQUIRE(scene.LaunchHelper(L"pseudo", true));
 	REQUIRE(scene.LaunchHelper(L"pseudo", true));
 	REQUIRE(Eventually([&scene]() { return scene.Owned(pseudo_windows); }));
+	REQUIRE(Eventually([&scene]() { return scene.TerminalHidden(); }, hide_bound));
 
 	std::this_thread::sleep_for(settle);
 
@@ -679,6 +699,7 @@ TEST_CASE("A ConsoleGuard shows a hidden Terminal window again once a pseudo con
 	REQUIRE(scene.LaunchHelper(L"pseudo", true));
 	REQUIRE(scene.LaunchHelper(L"pseudo", true));
 	REQUIRE(Eventually([&scene]() { return scene.Owned(pseudo_windows); }));
+	REQUIRE(Eventually([&scene]() { return scene.TerminalHidden(); }, hide_bound));
 
 	std::this_thread::sleep_for(settle);
 	REQUIRE_FALSE(scene.TerminalVisible());
@@ -721,7 +742,7 @@ TEST_CASE("A ConsoleGuard keeps a Terminal window outside the job hidden until i
 	REQUIRE(scene.LaunchHelper(L"pseudo", true));
 	REQUIRE(scene.LaunchHelper(L"terminal-now -Embedding", false));
 	REQUIRE(Observe(scene, seen, [&scene]() { return scene.Owned(1); }));
-	CHECK(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+	CHECK(Eventually([&scene]() { return scene.TerminalHidden(); }, hide_bound));
 
 	seen = false;
 	Watch(scene, seen, settle);
@@ -820,7 +841,7 @@ TEST_CASE("A ConsoleGuard keeps a handed off Terminal window hidden when its job
 	REQUIRE(client != no_demo);
 	REQUIRE(scene.LaunchHelper(Holding(client, true).c_str(), false));
 	REQUIRE(Observe(scene, seen, [&scene]() { return scene.Terminal() != nullptr; }));
-	CHECK(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+	CHECK(Eventually([&scene]() { return scene.TerminalHidden(); }, hide_bound));
 
 	seen = false;
 	Watch(scene, seen, hold_time + settle);
@@ -839,7 +860,7 @@ TEST_CASE("A ConsoleGuard hides a Terminal window of a running Terminal when it 
 	REQUIRE(client != no_demo);
 	REQUIRE(scene.LaunchHelper(Holding(client, false).c_str(), false));
 	REQUIRE(Observe(scene, seen, [&scene]() { return scene.Terminal() != nullptr; }));
-	CHECK(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+	CHECK(Eventually([&scene]() { return scene.TerminalHidden(); }, hide_bound));
 
 	seen = false;
 	Watch(scene, seen, hold_time + settle);
@@ -896,7 +917,7 @@ TEST_CASE("A ConsoleGuard shows a hidden Terminal window once the console it hos
 	REQUIRE(client != no_demo);
 	REQUIRE(scene.LaunchHelper(Holding(client, true).c_str(), false));
 	REQUIRE(Eventually([&scene]() { return scene.Terminal() != nullptr; }));
-	REQUIRE(Eventually([&scene]() { return !scene.TerminalVisible(); }, hide_bound));
+	REQUIRE(Eventually([&scene]() { return scene.TerminalHidden(); }, hide_bound));
 
 	std::this_thread::sleep_for(hold_time);
 	REQUIRE_FALSE(scene.TerminalVisible());
