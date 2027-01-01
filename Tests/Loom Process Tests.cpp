@@ -838,6 +838,55 @@ TEST_SUITE("Loom Process")
 		};
 	};
 
+	TEST_CASE("a sweep ends a process whose environment alone names a contained launch from a launcher that is gone, and no other")
+	{
+		const auto start = [](const Process::Marker& marker)
+		{
+			std::wstring environment = Process::EnvironmentWith(marker);
+			std::wstring command = HangCommand();
+			STARTUPINFOW startup{ };
+			startup.cb = sizeof(startup);
+			PROCESS_INFORMATION information{ };
+
+			REQUIRE(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, environment.data(), nullptr, &startup, &information));
+
+			HANDLE token = nullptr;
+			TOKEN_DEFAULT_DACL none{ };
+			CHECK(OpenProcessToken(information.hProcess, TOKEN_ADJUST_DEFAULT, &token));
+			CHECK(SetTokenInformation(token, TokenDefaultDacl, &none, sizeof(none)));
+			CloseHandle(token);
+			ResumeThread(information.hThread);
+			CloseHandle(information.hThread);
+
+			return information.hProcess;
+		};
+
+		const Process::Marker live = Process::NewMarker(Process::contained_kind);
+		const HANDLE launcher = start(live);
+		const uint32_t launcherId = GetProcessId(launcher);
+		const int64_t launcherStart = Process::StartTime(launcher);
+		const HANDLE orphan = start({ launcherId, launcherStart, live.sequence, Process::contained_kind });
+		const HANDLE detached = start({ launcherId, launcherStart, live.sequence, Process::detached_kind });
+		const HANDLE owned = start(live);
+
+		Process::SweepOrphans();
+		CHECK(WaitForSingleObject(orphan, 0) == WAIT_TIMEOUT);
+
+		TerminateProcess(launcher, ended_code);
+		REQUIRE(WaitForSingleObject(launcher, wait_limit_ms) == WAIT_OBJECT_0);
+
+		Process::SweepOrphans();
+		CHECK(WaitForSingleObject(orphan, wait_limit_ms) == WAIT_OBJECT_0);
+		CHECK(WaitForSingleObject(detached, 0) == WAIT_TIMEOUT);
+		CHECK(WaitForSingleObject(owned, 0) == WAIT_TIMEOUT);
+
+		for (const HANDLE process : { launcher, orphan, detached, owned })
+		{
+			TerminateProcess(process, ended_code);
+			CloseHandle(process);
+		};
+	};
+
 	TEST_CASE("a launched child carries its launch in its environment as in its token")
 	{
 		Child child({ "--process-child", "variable", "-", "LOOM_LAUNCH" });

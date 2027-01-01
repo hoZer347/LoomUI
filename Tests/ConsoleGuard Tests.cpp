@@ -1093,6 +1093,49 @@ namespace
 		return nullptr;
 	};
 
+	// Starts it as Git Bash does: its token has lost the launch's marker, and only its environment still names the launch.
+	HANDLE EscapeStripped(
+		const Scene& scene,
+		const Loom::Process::Marker& marker,
+		const wchar_t* line,
+		const DWORD flags)
+	{
+		std::wstring environment = Loom::Process::EnvironmentWith(marker);
+		std::wstring command = line;
+		std::wstring desktopName = scene.name;
+
+		STARTUPINFOW startup{ };
+		startup.cb = sizeof(startup);
+		startup.lpDesktop = desktopName.data();
+
+		PROCESS_INFORMATION information{ };
+
+		if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr, &startup, &information))
+			return nullptr;
+
+		TOKEN_DEFAULT_DACL none{ };
+		HANDLE token = nullptr;
+		const bool stripped = OpenProcessToken(information.hProcess, TOKEN_ADJUST_DEFAULT, &token)
+			&& SetTokenInformation(token, TokenDefaultDacl, &none, sizeof(none));
+
+		if (token != nullptr)
+			CloseHandle(token);
+
+		if (stripped)
+			ResumeThread(information.hThread);
+		else
+			TerminateProcess(information.hProcess, ended_code);
+
+		CloseHandle(information.hThread);
+
+		if (stripped)
+			return information.hProcess;
+
+		CloseHandle(information.hProcess);
+
+		return nullptr;
+	};
+
 	bool ConsoleVisible(const Scene& scene)
 	{
 		for (const HWND window : scene.Windows(console_class))
@@ -1219,6 +1262,26 @@ TEST_CASE("A ConsoleGuard hides the console window of a process an agent started
 	CHECK_FALSE(ConsoleVisible(scene));
 };
 
+TEST_CASE("A ConsoleGuard hides the console window of an escaped process that only its environment ties to the agent")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	ConsoleHides hides;
+	const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, hides.Log(), agent.launched.marker);
+	const Escapee escapee(EscapeStripped(scene, agent.launched.marker, stays_open, DETACHED_PROCESS));
+	REQUIRE(escapee.process);
+	REQUIRE_FALSE(Loom::Process::MarkerOfProcess(escapee.process).has_value());
+	REQUIRE(Eventually([&hides]() { return hides.Any(); }));
+	CHECK(Eventually([&scene]() { return !ConsoleVisible(scene); }));
+
+	std::this_thread::sleep_for(settle);
+	CHECK_FALSE(ConsoleVisible(scene));
+};
+
 TEST_CASE("A ConsoleGuard leaves the console window of a process started outside the job by someone else visible")
 {
 	Scene scene;
@@ -1246,6 +1309,27 @@ TEST_CASE("A process an agent started outside its job ends when the agent's job 
 	REQUIRE_MESSAGE(agent.started, agent.error);
 
 	const Escapee escapee(EscapeFrom(scene, agent.launched.process, escapes_quietly, CREATE_NO_WINDOW));
+	REQUIRE(escapee.process);
+
+	{
+		const Loom::Process::ConsoleGuard guard(agent.launched.job, scene.desktop, { }, { }, agent.launched.marker);
+
+		CHECK(Eventually([&escapee, &agent]() { return escapee.InJob(agent.launched.job); }));
+		TerminateJobObject(agent.launched.job, ended_code);
+	}
+
+	CHECK(escapee.Ends());
+};
+
+TEST_CASE("An escaped process that only its environment ties to the agent ends when the agent's job ends")
+{
+	Scene scene;
+	REQUIRE(scene.Ready());
+
+	const Agent agent(scene, test_executable, { "--fake-console", "idle" });
+	REQUIRE_MESSAGE(agent.started, agent.error);
+
+	const Escapee escapee(EscapeStripped(scene, agent.launched.marker, escapes_quietly, CREATE_NO_WINDOW));
 	REQUIRE(escapee.process);
 
 	{

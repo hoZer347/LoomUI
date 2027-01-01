@@ -99,7 +99,7 @@ namespace Loom
 		void Learn();
 		void Refresh();
 		std::vector<Marked> LearnedProcesses() const;
-		std::optional<Process::Marker> Cached(void* process);
+		std::optional<Process::Marker> Cached(void* process) const;
 		bool Learned(const Process::Marker& marker) const;
 		bool Member(void* process) const;
 		bool MemberId(unsigned long id) const;
@@ -136,7 +136,7 @@ namespace Loom
 		mutable std::mutex m_mutex;
 		std::mutex m_adoptMutex;
 		mutable std::mutex m_seenMutex;
-		std::map<Seen, std::optional<Process::Marker>> m_seen;
+		mutable std::map<Seen, std::optional<Process::Marker>> m_seen;
 		std::vector<Process::Marker> m_markers;
 		std::vector<Escapee> m_escapees;
 		bool m_ended = false;

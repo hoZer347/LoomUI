@@ -589,7 +589,7 @@ namespace Loom
 
 			BOOL inside = FALSE;
 			const bool member = IsProcessInJob(process, (HANDLE)m_job, &inside) && inside;
-			const std::optional<Process::Marker> marker = member ? Process::MarkerOfProcess(process) : std::nullopt;
+			const std::optional<Process::Marker> marker = member ? Process::LaunchOfProcess(process) : std::nullopt;
 
 			if (member)
 				members.emplace_back((uint32_t)list.ProcessIdList[index], Process::StartTime(process));
@@ -619,7 +619,7 @@ namespace Loom
 		if (IsProcessInJob((HANDLE)process, (HANDLE)m_job, &inside) && inside)
 			return true;
 
-		const std::optional<Process::Marker> marker = Process::MarkerOfProcess(process);
+		const std::optional<Process::Marker> marker = Cached(process);
 
 		return marker && Learned(*marker);
 	};
@@ -668,7 +668,7 @@ namespace Loom
 			if (process != nullptr)
 			{
 				if (Process::StartTime(process) == item.created)
-					marker = Process::MarkerOfProcess(process);
+					marker = Process::LaunchOfProcess(process);
 
 				CloseHandle(process);
 			};
@@ -701,7 +701,7 @@ namespace Loom
 		return marked;
 	};
 
-	std::optional<Process::Marker> Process::ConsoleGuard::Cached(void* process)
+	std::optional<Process::Marker> Process::ConsoleGuard::Cached(void* process) const
 	{
 		const Seen key{ GetProcessId((HANDLE)process), Process::StartTime(process) };
 		const std::lock_guard lock(m_seenMutex);
@@ -710,7 +710,7 @@ namespace Loom
 		if (known != m_seen.end())
 			return known->second;
 
-		return m_seen.emplace(key, Process::MarkerOfProcess(process)).first->second;
+		return m_seen.emplace(key, Process::LaunchOfProcess(process)).first->second;
 	};
 
 	bool Process::ConsoleGuard::Escaped(void* process, Process::Marker& marker)

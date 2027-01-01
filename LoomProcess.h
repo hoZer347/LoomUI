@@ -175,7 +175,7 @@ namespace Loom
 		static std::wstring EnvironmentWith(const Marker& marker);
 
 		// The launch of the process: its token's marker, else the LOOM_LAUNCH in its environment, or none. The
-		// handle needs PROCESS_QUERY_LIMITED_INFORMATION, and PROCESS_VM_READ for the environment.
+		// handle needs PROCESS_QUERY_LIMITED_INFORMATION.
 		static std::optional<Marker> LaunchOfProcess(void* process);
 
 

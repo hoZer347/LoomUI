@@ -929,7 +929,17 @@ namespace Loom
 		if (const std::optional<Marker> marker = MarkerOfProcess(process))
 			return marker;
 
-		return process != nullptr ? EnvironmentLaunch((HANDLE)process) : std::nullopt;
+		const HANDLE readable = process != nullptr
+			? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, GetProcessId((HANDLE)process))
+			: nullptr;
+
+		if (readable == nullptr)
+			return std::nullopt;
+
+		const std::optional<Marker> launch = EnvironmentLaunch(readable);
+		CloseHandle(readable);
+
+		return launch;
 	};
 
 	Process::Marker Process::NewMarker(uint32_t kind)
@@ -1080,7 +1090,7 @@ namespace Loom
 			else
 			{
 				process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, id);
-				current.emplace(key, process != nullptr && StartTime(process) == item.created ? MarkerOfProcess(process) : std::nullopt);
+				current.emplace(key, process != nullptr && StartTime(process) == item.created ? LaunchOfProcess(process) : std::nullopt);
 			};
 
 			const std::optional<Marker>& marker = current.at(key);
