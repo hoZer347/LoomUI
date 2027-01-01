@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -22,6 +23,8 @@ namespace
 	constexpr int go_error = 4;
 	constexpr int start_error = 5;
 	constexpr const wchar_t* start_argument = L"--start";
+	constexpr const wchar_t* ballast_argument = L"--ballast";
+	constexpr size_t megabyte = 1024 * 1024;
 	constexpr int success = 0;
 	constexpr DWORD go_wait_ms = 60000;
 
@@ -122,6 +125,15 @@ int wmain(int count, wchar_t** arguments)
 
 	if (count > 2 && std::wcscmp(arguments[1], start_argument) == 0)
 		return Start(count - 2, arguments + 2);
+
+	std::vector<char> ballast;
+
+	if (count > 2 && std::wcscmp(arguments[1], ballast_argument) == 0)
+	{
+		ballast.assign(wcstoul(arguments[2], nullptr, 10) * megabyte, 1);
+		count -= 2;
+		arguments += 2;
+	}
 
 	if (count > 3)
 		return usage_error;
