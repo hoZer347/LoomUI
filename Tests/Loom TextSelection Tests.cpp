@@ -29,6 +29,7 @@ namespace
 	constexpr const char* first_id = "first";
 	constexpr const char* second_id = "second";
 	constexpr const char* lead_id = "lead";
+	constexpr const char* beside_id = "beside";
 	constexpr const char* lines_id = "lines";
 	constexpr const char* document_id = "##Document";
 	constexpr const char* out_of_view_id = "outOfView";
@@ -37,12 +38,14 @@ namespace
 	constexpr const char* second_text = "Sheets drawn at twice the size";
 	constexpr const char* lead_text = "Review";
 	constexpr const char* lead_body = "Selectable prompts";
+	constexpr const char* beside_text = "Drawn in the next column";
 	constexpr const char* lines_text = "+added line\n-removed line\n context line";
 	constexpr const char* untouched = "untouched";
 	constexpr ImVec2 display = { 800, 600 };
 	constexpr ImVec2 away = { 790, 590 };
 	constexpr ImVec2 document_size = { 300, 120 };
 	constexpr float piece_width = 400;
+	constexpr float beside_width = 300;
 	constexpr float inset = 1;
 	constexpr float larger_font = 2;
 	constexpr int settle_frames = 3;
@@ -142,6 +145,7 @@ namespace
 		std::map<std::string, ImRect> rects;
 		int pressed = 0;
 		bool drawSecond = true;
+		bool drawBeside = false;
 		bool pressedPiece = false;
 		float firstScale = 1;
 		float firstFontSize = 0;
@@ -178,6 +182,13 @@ namespace
 
 				selection.Text(lead_id, lead_body, plain, piece_width, lead_text, lead_colour);
 				Record(lead_id);
+
+				if (drawBeside)
+				{
+					ImGui::SameLine();
+					selection.Text(beside_id, beside_text, plain, beside_width);
+					Record(beside_id);
+				};
 
 				if (ImGui::BeginChild(document_id, document_size, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar))
 				{
@@ -479,6 +490,25 @@ TEST_SUITE("TextSelection")
 		CHECK_FALSE(selected.empty());
 		CHECK(selected.size() < std::string_view(first_text).size());
 		CHECK(std::string_view(first_text).starts_with(selected));
+	};
+
+	TEST_CASE("a drag inside a piece beside another selects only its own text")
+	{
+		Screen screen;
+
+		screen.drawBeside = true;
+		screen.Frames(settle_frames);
+
+		const ImRect beside = screen.Rect(beside_id);
+
+		screen.DragFrom(Screen::Start(beside), Screen::End(beside));
+		CHECK(screen.selection.Selected() == beside_text);
+
+		screen.DragFrom(Screen::Start(screen.Rect(lead_id)), Screen::End(beside));
+		CHECK(screen.selection.Selected() == std::string(lead_text) + " " + lead_body + "\n" + beside_text);
+
+		screen.DragFrom(Screen::End(beside), Screen::Start(screen.Rect(lead_id)));
+		CHECK(screen.selection.Selected() == std::string(lead_text) + " " + lead_body + "\n" + beside_text);
 	};
 
 	TEST_CASE("a piece drawn in a pushed font is hit tested in that font, not the one current at End")

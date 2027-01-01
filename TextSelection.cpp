@@ -347,6 +347,7 @@ namespace Loom
 	{
 		const ImVec2 mouse = ImGui::GetMousePos();
 		const Drawn* last = nullptr;
+		const Drawn* level = nullptr;
 
 		for (const Drawn& drawn : m_drawn)
 		{
@@ -357,18 +358,21 @@ namespace Loom
 
 			if (mouse.y < drawn.min.y)
 			{
+				if (level != nullptr)
+					break;
+
 				m_focus = { drawn.id, 0 };
 				return;
 			};
 
-			if (mouse.y < drawn.max.y)
-			{
-				m_focus = { drawn.id, OffsetIn(*drawn.cached, drawn.origin, mouse) };
-				return;
-			};
+			if (mouse.y < drawn.max.y
+				&& (level == nullptr || mouse.x >= drawn.min.x))
+				level = &drawn;
 		};
 
-		if (last != nullptr)
+		if (level != nullptr)
+			m_focus = { level->id, OffsetIn(*level->cached, level->origin, mouse) };
+		else if (last != nullptr)
 			m_focus = { last->id, last->cached->text.size() };
 	};
 
