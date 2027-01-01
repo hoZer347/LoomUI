@@ -24,6 +24,7 @@ namespace Loom
 	{
 		class ConsoleGuard;
 		class AudioGuard;
+		class ConsoleRecord;
 
 		// Which launch made a process: the launcher and when it started, the launch's number, and
 		// whether the process is contained (ended with its launch) or detached (left running, hidden).

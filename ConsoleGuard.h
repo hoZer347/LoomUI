@@ -104,7 +104,6 @@ namespace Loom
 		bool Member(void* process) const;
 		bool MemberId(unsigned long id) const;
 		bool Escaped(void* process, Process::Marker& marker);
-		std::string Describe(unsigned long id) const;
 		void Note(const std::string& line) const;
 		void Settle();
 		void Release(void* terminal, bool show);

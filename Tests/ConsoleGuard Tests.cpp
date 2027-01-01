@@ -28,6 +28,8 @@ using Loom::Testing::load_slack;
 
 extern std::filesystem::path test_executable;
 
+int FakeRecordedWindows(int count, char** arguments);
+
 #pragma region Fake Terminal Windows
 
 namespace
@@ -245,7 +247,7 @@ int FakeConsoleWindows(int count, char** arguments)
 		return 0;
 	};
 
-	return helper_failed;
+	return FakeRecordedWindows(count, arguments);
 };
 
 #pragma endregion

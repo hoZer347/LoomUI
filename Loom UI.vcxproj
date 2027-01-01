@@ -75,6 +75,9 @@
     <ClInclude Include="CodeFrames.h" />
     <ClInclude Include="CodeSyntax.h" />
     <ClInclude Include="ConsoleGuard.h" />
+    <ClInclude Include="ConsoleProcesses.h" />
+    <ClInclude Include="ConsoleRecord.h" />
+    <ClInclude Include="ConsoleRecordLog.h" />
     <ClInclude Include="EditorIcons.h" />
     <ClInclude Include="EditorTheme.h" />
     <ClInclude Include="ExtensionRegistry.h" />
@@ -122,6 +125,9 @@
     <ClCompile Include="CodeFrames.cpp" />
     <ClCompile Include="CodeSyntax.cpp" />
     <ClCompile Include="ConsoleGuard.cpp" />
+    <ClCompile Include="ConsoleProcesses.cpp" />
+    <ClCompile Include="ConsoleRecord.cpp" />
+    <ClCompile Include="ConsoleRecordLog.cpp" />
     <ClCompile Include="EditorTheme.cpp" />
     <ClCompile Include="ExtensionRegistry.cpp" />
     <ClCompile Include="Files.cpp" />
